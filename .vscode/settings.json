@@ -4,5 +4,9 @@
     "cmake.generator": "Ninja",
     "cmake.configureOnOpen": false,
     "cmake.exportCompileCommandsFile": true,
-    "cmake.copyCompileCommands": "${workspaceFolder}/extensions/dolphin/compile_commands.json"
+    "cmake.copyCompileCommands": "${workspaceFolder}/extensions/dolphin/compile_commands.json",
+    "sonarlint.connectedMode.project": {
+        "connectionId": "generalchad",
+        "projectKey": "generalchad_OpenDrive"
+    }
 }
