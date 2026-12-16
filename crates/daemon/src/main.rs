@@ -1,9 +1,10 @@
 mod dbus;
+mod instance;
 mod notify;
 mod quota;
 
 use anyhow::{Context, Result};
-use fuse3::{raw::Session, MountOptions};
+use fuse3::raw::Session;
 use futures::StreamExt;
 use graph_client::{AuthManager, GraphClient};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -34,23 +35,11 @@ async fn main() -> Result<()> {
     info!("OneDrive for Linux daemon starting — {VERSION}");
 
     // ── Single-instance lock ───────────────────────────────────────────────────
-    let pid_path = dirs::runtime_dir()
-        .unwrap_or_else(|| dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp")))
-        .join("onedrive-linux.pid");
-    if let Ok(existing) = std::fs::read_to_string(&pid_path) {
-        let existing_pid = existing.trim().parse::<u32>().unwrap_or(0);
-        let stat_path = PathBuf::from(format!("/proc/{existing_pid}/stat"));
-        let is_alive = std::fs::read_to_string(&stat_path)
-            .map(|s| !s.contains(") Z")) // Z = zombie, not really running
-            .unwrap_or(false);
-        if is_alive {
-            anyhow::bail!(
-                "Another instance is already running (PID {existing_pid}). \
-                 Stop it first with: kill {existing_pid}"
-            );
-        }
-    }
-    std::fs::write(&pid_path, std::process::id().to_string()).ok();
+    let pid_dir = dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .context("cannot locate a user directory for the daemon lock")?;
+    std::fs::create_dir_all(&pid_dir).context("create daemon lock directory")?;
+    let _instance = instance::Instance::acquire(&pid_dir.join("onedrive-linux.pid"))?;
 
     // ── First-run setup ────────────────────────────────────────────────────────
     // If no config file exists yet, run the automatic admin setup flow.
@@ -69,27 +58,7 @@ async fn main() -> Result<()> {
     // ── Config ─────────────────────────────────────────────────────────────────
     let config = Config::load().context("load config")?;
     let config = Arc::new(config);
-    info!("Sync directory: {:?}", config.sync_dir);
-
-    // ── Panic hook — ensure FUSE is unmounted on crash ─────────────────────────
-    // Without this, a panic leaves a ghost FUSE mount that hangs any process
-    // (e.g. Dolphin) that tries to access the sync directory. Installed after
-    // config load so it targets the *configured* sync_dir, not a guessed one.
-    let default_panic = std::panic::take_hook();
-    let panic_sync_dir = config.sync_dir.clone();
-    std::panic::set_hook(Box::new(move |info| {
-        default_panic(info);
-        // Best-effort lazy unmount; ignore errors.
-        let _ = std::process::Command::new("fusermount3")
-            .args(["-uz", panic_sync_dir.to_string_lossy().as_ref()])
-            .status();
-    }));
-
-    // Unmount any stale FUSE mount left by a previous unclean shutdown.
-    if vfs::is_mounted(&config.sync_dir) {
-        info!("Unmounting stale FUSE mount at {:?}", config.sync_dir);
-        let _ = vfs::unmount(&config.sync_dir);
-    }
+    vfs::recover_stale_mount(&config.sync_dir).context("check previous mount")?;
     tokio::fs::create_dir_all(&config.sync_dir)
         .await
         .context("create sync_dir")?;
@@ -158,13 +127,13 @@ async fn main() -> Result<()> {
             );
         }
 
-        let mount_options = MountOptions::default();
+        let mount_options = vfs::mount_options();
         let handle = Session::new(mount_options)
             .mount_with_unprivileged(fs, &mountpoint)
             .await
             .context("mount FUSE filesystem")?;
 
-        info!("FUSE filesystem mounted at {:?}", mountpoint);
+        info!("FUSE filesystem mounted");
         Some(handle)
     } else {
         None
@@ -294,10 +263,6 @@ async fn main() -> Result<()> {
             error!("Unmount error: {e}");
         }
     }
-
-    // Remove the PID file so a later instance with a recycled PID isn't
-    // mistaken for us still running.
-    let _ = std::fs::remove_file(&pid_path);
 
     info!("Daemon stopped");
     Ok(())

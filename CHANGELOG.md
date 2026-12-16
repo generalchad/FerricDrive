@@ -27,6 +27,9 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 - Repeated Files On-Demand conflicts now keep separate private copies.
   Use `odctl failed-uploads` and `odctl recover-upload` to export each
   version even after cache cleanup or restart.
+- Startup now locks the PID file and recovers disconnected FerricDrive
+  mounts owned by the current user. Ambiguous mounts and PIDs stop startup
+  for inspection.
 
 ### Documentation
 

@@ -8,6 +8,7 @@ name = "onedrive-daemon"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 sync-engine = { path = "../sync-engine" }
 graph-client = { path = "../graph-client" }
 vfs = { path = "../vfs" }

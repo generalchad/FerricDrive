@@ -290,7 +290,16 @@ Microsoft Graph plus user-selected authentication endpoints.
 shown above.
 
 **FUSE mount fails.** Check `/dev/fuse`, the `fuse3` package, membership in the
-distribution's `fuse` group, and an old mount with `findmnt`.
+distribution's `fuse` group, and the configured directory with `findmnt`.
+Use a dedicated directory without nested mounts or a symlink at the mountpoint.
+Restarting the daemon recovers disconnected mounts marked `ferricdrive` for
+your user. Older generic FUSE mounts require manual identification. Check
+the owning application before unmounting anything.
+
+**Startup reports a PID or lock conflict.** Check `systemctl --user status
+onedrive-linux.service` and inspect the recorded PID with `ps -p PID -o pid,user,comm`.
+A PID can be reused. Do not terminate a process or remove a lock based solely
+on the number. An empty PID file after shutdown is expected.
 
 **`odctl` cannot connect.** Start
 `onedrive-linux.service` and check the session bus and daemon journal.

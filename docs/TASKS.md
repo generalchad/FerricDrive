@@ -26,7 +26,7 @@ work exists. Historical completed notes remain in `DEVLOG.md`.
 | Retry/upload | `crates/sync-engine/src/engine/uploads.rs`, `db.rs` |
 | Cache/pin/unpin | `crates/sync-engine/src/engine/cache.rs`, `pin.rs` |
 | FUSE operations | `crates/vfs/src/filesystem.rs`, `mount.rs`, `pending.rs` |
-| Daemon lifecycle | `crates/daemon/src/main.rs`, `dbus.rs`, `notify.rs` |
+| Daemon lifecycle | `crates/daemon/src/main.rs`, `instance.rs`, `dbus.rs`, `notify.rs` |
 | Tray/flyout | `crates/tray/src/`, `crates/flyout/src/` |
 | `odctl` | `crates/cli/src/main.rs` |
 | Install/service | `install.sh`, `deploy.sh`, `config/systemd/` |
@@ -96,11 +96,6 @@ workflow integration.
 **Done when:** remote and local event tests prove unselected folders remain
 absent and untouched in OneDrive, and the stale comment in
 `sync-engine/src/config.rs` is corrected.
-
-### P2. Test stale mount and PID recovery
-
-**Done when:** daemon start recovers only mounts/locks it owns and reports
-ambiguous processes without deleting user data.
 
 ### P3. Establish support matrix
 

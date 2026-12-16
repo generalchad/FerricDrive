@@ -103,9 +103,10 @@ repository-name cleanup and artifact smoke tests remain.
 SQLite schema versioning, legacy migration fixtures, rollback tests and a
 newer-version guard are in place. FUSE edits survive the quiet period and
 shutdown timeout in SQLite. Process restart tests cover closed and interrupted
-edits, and a mount test exercises shutdown flush. Remaining work includes
+edits, and a mount test exercises shutdown flush. Startup tests cover stale
+PID recovery and a disconnected FerricDrive mount after a process exits.
+Remaining work includes
 
-- recovery guidance for stale mounts;
 - large-backlog tests for pending edits;
 - large-drive and offline/reconnect stress coverage;
 - documented database and token recovery procedures.
@@ -215,17 +216,16 @@ is used to make a Linux parity claim.
 
 ## 6. Recommended execution order
 
-1. Exercise stale-mount and PID recovery end to end (P2).
-2. Correct installer provenance, smoke-test artifacts and sign releases
+1. Correct installer provenance, smoke-test artifacts and sign releases
    (R1/R3/R4).
-3. Build the OneDrive parity matrix and finish sustained real-account
+2. Build the OneDrive parity matrix and finish sustained real-account
    acceptance (A1/O).
-4. Migrate provider/account persistence and extract the provider contract
+3. Migrate provider/account persistence and extract the provider contract
    behavior-preservingly (A2/A3).
-5. Reach the evidence-based Linux OneDrive 1.0 gate.
-6. Add and dogfood one second provider on Linux (A4).
-7. Extract the platform filesystem boundary and add Windows OneDrive (A5/A6).
-8. Add further providers only after the existing provider/platform combinations
+4. Reach the evidence-based Linux OneDrive 1.0 gate.
+5. Add and dogfood one second provider on Linux (A4).
+6. Extract the platform filesystem boundary and add Windows OneDrive (A5/A6).
+7. Add further providers only after the existing provider/platform combinations
    pass the same recovery and Files On-Demand acceptance suite.
 
 ## 7. Open questions

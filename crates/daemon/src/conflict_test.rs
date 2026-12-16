@@ -88,7 +88,7 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
     .await
     .unwrap();
     let pending = fs.pending_uploads();
-    let handle = Session::new(MountOptions::default())
+    let handle = Session::new(vfs::mount_options())
         .mount_with_unprivileged(fs, &mount)
         .await
         .unwrap();

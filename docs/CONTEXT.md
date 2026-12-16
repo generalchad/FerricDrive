@@ -263,15 +263,22 @@ At startup the daemon:
 
 1. creates a single-instance PID guard;
 2. runs first-use Azure application setup when config is missing;
-3. loads config and authenticates;
+3. loads config, checks the sync directory and authenticates;
 4. opens SQLite and starts the sync engine;
 5. mounts FUSE when on-demand is enabled;
 6. starts the tray, event collectors, D-Bus, and notifications;
 7. waits for SIGINT/SIGTERM.
 
-Shutdown flushes debounced edits for at most 60 seconds, unmounts FUSE, and
-removes the PID file. A panic hook attempts a lazy unmount to avoid leaving a
-ghost mount.
+The daemon holds an exclusive lock on the per-user PID file. It checks
+existing records for compatibility with older daemons. A live or uncertain
+PID stops startup. Shutdown flushes debounced edits for up to 60 seconds,
+unmounts the session and clears the PID while retaining the lock file.
+
+Startup only detaches a disconnected FUSE mount with the FerricDrive source
+and current user ID at the configured path. It rechecks the kernel mount ID
+before invoking `fusermount3`. Foreign, unmarked, active, nested or stacked
+mounts stop startup before directory preparation. A crash leaves recovery
+to the next start instead of running a path-based unmount from a panic hook.
 
 Tray startup failure is non-fatal in a headless environment. D-Bus failure is
 logged; the sync daemon can continue, but `odctl` and the UIs cannot control it.

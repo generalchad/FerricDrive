@@ -1419,3 +1419,69 @@ async fn shutdown_flushes_renamed_edits_and_does_not_replay_unlinked_files() {
         NEW_CONTENT
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_disconnected_ferricdrive_mount_is_recovered() {
+    if !fuse_available() {
+        skip("no /dev/fuse or fusermount3 available");
+        return;
+    }
+    if let Some(root) = std::env::var_os("FERRIC_MOUNT_CHILD") {
+        let root = Path::new(&root);
+        let mount = root.join("mount with spaces");
+        let graph = test_graph("http://127.0.0.1", root);
+        let fs = vfs::OneDriveFS::new(
+            Arc::new(Database::open(&root.join("db")).unwrap()),
+            graph,
+            mount.clone(),
+            root.join("cache"),
+            vec![],
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let _handle = fuse3::raw::Session::new(vfs::mount_options())
+            .mount_with_unprivileged(fs, &mount)
+            .await
+            .unwrap();
+        let path = mount.clone();
+        let error = tokio::task::spawn_blocking(move || vfs::recover_stale_mount(&path))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("still active"), "{error:#}");
+        // Exit without dropping the session to leave a real disconnected mount.
+        std::process::exit(42);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mount = root.path().join("mount with spaces");
+    std::fs::create_dir(&mount).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "only_a_disconnected_ferricdrive_mount_is_recovered",
+            "--nocapture",
+        ])
+        .env("FERRIC_MOUNT_CHILD", root.path())
+        .status()
+        .unwrap();
+    let disconnected = std::fs::read_dir(&mount)
+        .and_then(|mut dir| dir.next().transpose())
+        .err()
+        .and_then(|e| e.raw_os_error());
+    let result = vfs::recover_stale_mount(&mount);
+    if result.is_err() && disconnected == Some(libc::ENOTCONN) {
+        // The fixture is ours, even when the code under test refused it.
+        let _ = std::process::Command::new("fusermount3")
+            .arg("-uz")
+            .arg(&mount)
+            .status();
+    }
+    assert_eq!(status.code(), Some(42));
+    assert_eq!(disconnected, Some(libc::ENOTCONN));
+    result.unwrap();
+    assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 0);
+    std::fs::write(mount.join("local"), b"kept").unwrap();
+    vfs::recover_stale_mount(&mount).unwrap();
+    assert_eq!(std::fs::read(mount.join("local")).unwrap(), b"kept");
+}

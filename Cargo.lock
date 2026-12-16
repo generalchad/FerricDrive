@@ -845,6 +845,7 @@ dependencies = [
  "fuse3",
  "futures",
  "graph-client",
+ "libc",
  "parking_lot",
  "serde_json",
  "signal-hook",
