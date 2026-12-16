@@ -1,0 +1,8 @@
+{
+    "cmake.sourceDirectory": "${workspaceFolder}/extensions/dolphin",
+    "cmake.buildDirectory": "${workspaceFolder}/extensions/dolphin/build",
+    "cmake.generator": "Ninja",
+    "cmake.configureOnOpen": false,
+    "cmake.exportCompileCommandsFile": true,
+    "cmake.copyCompileCommands": "${workspaceFolder}/extensions/dolphin/compile_commands.json"
+}
