@@ -1265,7 +1265,7 @@ async fn edit_fixture(
         graph,
         mount,
         cache,
-        vec![],
+        Config::default_excluded_patterns(),
         Duration::from_secs(900),
     )
     .await
@@ -1299,7 +1299,21 @@ async fn shutdown_recovers_closed_edits_and_preserves_incomplete_writes() {
         let server = mock_graph().await;
         let (db, engine, fs) = edit_fixture(root, &server).await;
         engine.sync_once().await.unwrap();
-        write_existing(&fs, mode != "open").await;
+        if mode == "replacement" {
+            use fuse3::raw::{Filesystem, Request};
+            save_draft(&fs, "draft").await;
+            fs.rename(
+                Request::default(),
+                1,
+                "draft".as_ref(),
+                1,
+                "hello.txt".as_ref(),
+            )
+            .await
+            .unwrap();
+        } else {
+            write_existing(&fs, mode != "open").await;
+        }
         assert_eq!(engine.pending_uploads().await, 1);
         assert!(db.due_uploads(8).await.unwrap().is_empty());
         engine
@@ -1308,8 +1322,13 @@ async fn shutdown_recovers_closed_edits_and_preserves_incomplete_writes() {
             .unwrap();
         assert_eq!(engine.free_up_space().await, 0);
         engine.cleanup_cache().await;
+        let item = db
+            .get_child_by_name("root", "hello.txt")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            std::fs::read(root.join("cache/file1")).unwrap(),
+            std::fs::read(root.join("cache").join(item.id)).unwrap(),
             WRITTEN_CONTENT
         );
         let pending = fs.pending_uploads();
@@ -1326,7 +1345,7 @@ async fn shutdown_recovers_closed_edits_and_preserves_incomplete_writes() {
         // No Rust destructors, graceful unmount, or runtime cleanup.
         std::process::exit(42);
     }
-    for mode in ["open", "waiting", "timeout"] {
+    for mode in ["open", "waiting", "timeout", "replacement"] {
         let root = tempfile::tempdir().unwrap();
         let status = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -1497,4 +1516,110 @@ async fn only_a_disconnected_ferricdrive_mount_is_recovered() {
     })
     .await
     .unwrap();
+}
+
+async fn save_draft(fs: &vfs::OneDriveFS, name: &str) {
+    use fuse3::raw::{Filesystem, Request};
+    let req = Request::default();
+    let file = fs.create(req, 1, name.as_ref(), 0, 0).await.unwrap();
+    fs.write(req, file.attr.ino, file.fh, 0, WRITTEN_CONTENT, 0, 0)
+        .await
+        .unwrap();
+    fs.release(req, file.attr.ino, file.fh, 0, 0, false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn replacement_preserves_a_queued_destination_and_both_sources() {
+    use fuse3::raw::{Filesystem, Request};
+    let root = tempfile::tempdir().unwrap();
+    let server = mock_graph().await;
+    let (db, engine, fs) = edit_fixture(root.path(), &server).await;
+    engine.sync_once().await.unwrap();
+    write_existing(&fs, true).await;
+    save_draft(&fs, "draft").await;
+    assert!(fs
+        .rename(
+            Request::default(),
+            1,
+            "draft".as_ref(),
+            1,
+            "hello.txt".as_ref()
+        )
+        .await
+        .is_err());
+    assert_eq!(engine.pending_uploads().await, 2);
+    for name in ["draft", "hello.txt"] {
+        let item = db.get_child_by_name("root", name).await.unwrap().unwrap();
+        let edit = db.waiting_edit(&item.id).await.unwrap().unwrap();
+        assert_eq!(std::fs::read(edit.source_path).unwrap(), WRITTEN_CONTENT);
+    }
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|req| req.method == "GET"));
+}
+
+#[tokio::test]
+async fn replacement_uses_the_target_revision_and_recovers_conflicts() {
+    use fuse3::raw::{Filesystem, Request};
+    for (draft, conflict) in [("draft", false), ("draft.tmp", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let server = mock_graph().await;
+        let (db, engine, fs) = edit_fixture(root.path(), &server).await;
+        engine.sync_once().await.unwrap();
+        if conflict {
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(412))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        let req = Request::default();
+        let ino = fs
+            .lookup(req, 1, "hello.txt".as_ref())
+            .await
+            .unwrap()
+            .attr
+            .ino;
+        let handle = fs.open(req, ino, 0).await.unwrap();
+        fs.release(req, ino, handle.fh, 0, 0, false).await.unwrap();
+        save_draft(&fs, draft).await;
+        fs.rename(req, 1, draft.as_ref(), 1, "hello.txt".as_ref())
+            .await
+            .unwrap();
+        let pending = fs.pending_uploads();
+        pending.flush_now().await;
+        assert!(pending.wait_idle(Duration::from_secs(5)).await);
+        let requests = server.received_requests().await.unwrap();
+        let writes: Vec<_> = requests.iter().filter(|req| req.method != "GET").collect();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].method, "PUT");
+        assert_eq!(
+            writes[0].url.path(),
+            "/me/drive/items/root:/hello.txt:/content"
+        );
+        assert_eq!(writes[0].headers["if-match"], ETAG);
+        assert_eq!(writes[0].body, WRITTEN_CONTENT);
+        assert_eq!(engine.pending_uploads().await, 0);
+        assert!(db.get_child_by_name("root", draft).await.unwrap().is_none());
+        if conflict {
+            let failed = engine.failed_uploads(0).await.unwrap();
+            assert_eq!(failed.len(), 1);
+            let export = root.path().join("export");
+            engine
+                .recover_upload(failed[0].0, export.clone())
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(export).unwrap(), WRITTEN_CONTENT);
+        } else {
+            assert_eq!(
+                std::fs::read(root.path().join("cache/file1")).unwrap(),
+                WRITTEN_CONTENT
+            );
+        }
+    }
 }

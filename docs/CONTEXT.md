@@ -206,6 +206,13 @@ its remote counterpart.
 
 ## 8. Uploads, retries, and conflicts
 
+An atomic save over a clean OneDrive file retargets the local edit and its
+queue entry in one transaction. It inherits the destination's ETag and pin.
+The remote file stays in place until a conditional upload succeeds. A busy
+destination, an already uploading source, a missing revision or two remote
+identities prevent replacement. Keep the draft and retry after sync or save
+under a new name. A pending replacement must finish before another rename.
+
 Ordinary updates use the recorded ETag in `If-Match`. A Graph precondition
 failure is a conflict, not permission to overwrite. FUSE and the retry worker
 save a separate private snapshot for each conflict. The stopped-upload record

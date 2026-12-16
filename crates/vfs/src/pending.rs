@@ -85,6 +85,14 @@ impl PendingUploads {
         }
     }
 
+    /// Keep the waiter from reading the old name during a replacement.
+    /// Once an upload has started it may already have created a remote item.
+    pub(crate) async fn before_upload(&self, id: &str) -> Option<(impl Drop + '_, bool)> {
+        let state = self.state.lock().await;
+        let waiting = state.due.contains_key(id);
+        (!state.in_flight.contains(id)).then_some((state, waiting))
+    }
+
     /// Move an item from waiting to uploading. The returned guard keeps it
     /// counted until dropped.
     pub async fn begin_upload(self: &std::sync::Arc<Self>, item_id: &str) -> UploadGuard {

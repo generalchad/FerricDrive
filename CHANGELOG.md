@@ -21,6 +21,10 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ### Fixed
 
+- Files On-Demand atomic saves now check the destination revision and keep
+  the remote file intact on failure. Unsafe replacements return an error so
+  the draft can be saved separately.
+
 - Files On-Demand protects pending edits from cache cleanup and retries
   closed edits after a restart. Interrupted writes are available for review
   through `odctl failed-uploads`.

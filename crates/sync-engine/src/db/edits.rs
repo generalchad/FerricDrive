@@ -178,7 +178,108 @@ impl Database {
         .await
     }
 
-    /// Only explicit unlink/replacement through the mount cancels work.
+    /// A local atomic save keeps its cache identity until Graph accepts
+    /// the bytes. Transfer the clean destination's revision and pin to that
+    /// edit in the same transaction as its new name. A concurrent save,
+    /// delta or retry invalidates the observations made by the caller.
+    pub async fn replace_with_edit(
+        &self,
+        source: &DbItem,
+        target: &DbItem,
+        cache: &Path,
+        writing: bool,
+    ) -> Result<bool> {
+        let source = source.clone();
+        let target = target.clone();
+        let cache = cache.to_owned();
+        self.with_conn(move |conn| {
+            if !source.id.starts_with("_local_") || target.id.starts_with("_local_")
+                || target.etag.as_deref().is_none_or(str::is_empty)
+                || Path::new(&target.id).file_name() != Some(target.id.as_ref())
+            {
+                return Ok(false);
+            }
+            let path = cache.join(&source.id);
+            anyhow::ensure!(std::fs::symlink_metadata(&path)?.is_file(), "missing edit");
+            let tx = conn.unchecked_transaction()?;
+            let removed = tx.execute(
+                "DELETE FROM items WHERE id=?1 AND local_path=?2 AND etag=?3
+                 AND parent_id=?4 AND name=?5 AND is_folder=0 AND pinned=?6
+                 AND sync_state IN ('synced','cloud_only','pinned')
+                 AND NOT EXISTS (SELECT 1 FROM upload_queue WHERE item_id=?1)
+                 AND NOT EXISTS (SELECT 1 FROM failed_uploads WHERE item_id=?1 AND snapshot IS NULL)
+                 AND NOT EXISTS (SELECT 1 FROM upload_sessions WHERE item_id=?1)",
+                params![target.id, target.local_path.to_str(), target.etag, target.parent_id, target.name, target.pinned],
+            )?;
+            if removed != 1 {
+                return Ok(false);
+            }
+            let moved = tx.execute(
+                "UPDATE items SET local_path=?3, name=?4, parent_id=?5, etag=?6,
+                 pinned=?7, sync_state='local_only'
+                 WHERE id=?1 AND local_path=?2 AND is_folder=0 AND etag IS NULL
+                 AND sync_state IN ('local_only','syncing')
+                 AND NOT EXISTS (SELECT 1 FROM upload_queue WHERE item_id=?1 AND phase NOT IN ('writing','waiting'))
+                 AND NOT EXISTS (SELECT 1 FROM upload_sessions WHERE item_id=?1)",
+                params![source.id,source.local_path.to_str(),target.local_path.to_str(),target.name,
+                        target.parent_id,target.etag,target.pinned],
+            )?;
+            if moved != 1 {
+                return Ok(false);
+            }
+            // An excluded editor temporary file may have no queue row yet.
+            tx.execute(
+                "INSERT OR REPLACE INTO upload_queue
+                 (item_id,parent_id,name,source_path,attempts,next_attempt,phase)
+                 VALUES (?1,?2,?3,?4,0,?5,?6)",
+                params![source.id,target.parent_id,target.name,path.to_str(),
+                        Utc::now().to_rfc3339(),if writing {"writing"} else {"waiting"}],
+            )?;
+            tx.execute("DELETE FROM local_modes WHERE item_id=?1", [&target.id])?;
+            // Only the clean, recoverable cache may be discarded. A failed
+            // commit leaves the original row available for rehydration.
+            match std::fs::remove_file(cache.join(&target.id)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                result => result?,
+            }
+            tx.commit()?;
+            Ok(true)
+        }).await
+    }
+
+    /// Rename only the expected row. Unlike a delta upsert, a rename must
+    /// never evict another item that arrived since the name lookup.
+    pub async fn rename_item(&self, original: &DbItem, updated: &DbItem) -> Result<()> {
+        let original = original.clone();
+        let updated = updated.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let changed = tx.execute(
+                "UPDATE items SET local_path=?3, name=?4, parent_id=?5, etag=?6, ctag=?7
+                 WHERE id=?1 AND local_path=?2 AND etag IS ?8",
+                params![
+                    original.id,
+                    original.local_path.to_str(),
+                    updated.local_path.to_str(),
+                    updated.name,
+                    updated.parent_id,
+                    updated.etag,
+                    updated.ctag,
+                    original.etag
+                ],
+            )?;
+            anyhow::ensure!(changed == 1, "rename source changed");
+            tx.execute(
+                "UPDATE upload_queue SET name=?2,parent_id=?3 WHERE item_id=?1",
+                params![original.id, updated.name, updated.parent_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Only explicit unlink through the mount cancels work.
     pub async fn unlink_item(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
         self.with_conn(move |conn| {
