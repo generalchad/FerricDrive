@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OneDrive for Linux — one-command installer.
+# FerricDrive — OneDrive for Linux installer.
 #
 # Already have an Azure app registration (or an existing config):
 #   curl -fsSL .../install.sh | bash
@@ -22,7 +22,8 @@
 #   --purge            With --uninstall: also remove config, tokens, and local database
 set -euo pipefail
 
-REPO="franzjeger/OneDriveForLinux"
+REPO="generalchad/FerricDrive"
+TAG_PATTERN='^v[0-9]+[.][0-9]+[.][0-9]+$'
 BIN_DIR="$HOME/.local/bin"
 UNIT_DIR="$HOME/.config/systemd/user"
 SERVICE="onedrive-linux.service"
@@ -42,7 +43,10 @@ PURGE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --version) VERSION="$2"; shift 2 ;;
+        --version)
+            [[ "${2:-}" =~ $TAG_PATTERN ]] || { echo "Expected --version vX.Y.Z" >&2; exit 1; }
+            VERSION="$2"
+            shift 2 ;;
         --client-id) CLIENT_ID="$2"; shift 2 ;;
         --setup-azure) SETUP_AZURE=1; shift ;;
         --local) LOCAL=1; shift ;;
@@ -101,11 +105,7 @@ ok "fuse3 present"
 mkdir -p "$BIN_DIR" "$UNIT_DIR" "$MENU_DIR"
 
 if [ "$LOCAL" = 1 ]; then
-    say "Installing binaries from current directory…"
-    for bin in onedrive-daemon odctl onedrive-flyout; do
-        [ -f "$bin" ] || die "$bin not found here — run inside an unpacked release."
-        install -m 755 "$bin" "$BIN_DIR/"
-    done
+    SRC="$PWD"
 else
     command -v curl >/dev/null 2>&1 || die "curl is required."
     if [ -z "$VERSION" ]; then
@@ -120,7 +120,8 @@ else
             | sed -n '1p')
         [ -n "$VERSION" ] || die "Could not determine the latest release."
     fi
-    say "Downloading OneDrive for Linux $VERSION…"
+    [[ "$VERSION" =~ $TAG_PATTERN ]] || die "Invalid FerricDrive release tag."
+    say "Downloading FerricDrive $VERSION…"
     TMP=$(mktemp -d)
     trap 'rm -rf "$TMP"' EXIT
     TARBALL="onedrive-linux-$VERSION-x86_64.tar.gz"
@@ -128,14 +129,20 @@ else
     curl -fSL --progress-bar -o "$TMP/$TARBALL" "$BASE/$TARBALL"
     curl -fsSL -o "$TMP/$TARBALL.sha256" "$BASE/$TARBALL.sha256"
     say "Verifying checksum…"
-    (cd "$TMP" && sha256sum -c "$TARBALL.sha256" >/dev/null) || die "Checksum mismatch — aborting."
+    # Compare the exact manifest produced by release.yml. Never let a
+    # downloaded checksum file choose which local file to verify.
+    actual=$(cd "$TMP" && sha256sum "$TARBALL")
+    [[ "$actual" == "$(<"$TMP/$TARBALL.sha256")" ]] || die "Checksum mismatch — aborting."
     ok "Checksum OK"
     tar xzf "$TMP/$TARBALL" -C "$TMP"
     SRC="$TMP/onedrive-linux-$VERSION-x86_64"
-    for bin in onedrive-daemon odctl onedrive-flyout; do
-        install -m 755 "$SRC/$bin" "$BIN_DIR/"
-    done
 fi
+for bin in onedrive-daemon odctl onedrive-flyout; do
+    [ -f "$SRC/$bin" ] || die "Incomplete release, missing $bin."
+done
+for bin in onedrive-daemon odctl onedrive-flyout; do
+    install -m 755 "$SRC/$bin" "$BIN_DIR/"
+done
 ok "Binaries installed to $BIN_DIR"
 
 # ── PATH ─────────────────────────────────────────────────────────────────────
@@ -225,22 +232,16 @@ if [ -f "$CONFIG_DIR/config.toml" ]; then
     [ -n "$CONFIGURED" ] && SYNC_DIR="${CONFIGURED/#\~/$HOME}"
 fi
 
-fetch_asset() {
-    # $1 = path within the repo, $2 = destination
-    if [ "$LOCAL" = 1 ] && [ -f "$1" ]; then
-        cp "$1" "$2"
-    else
-        curl -fsSL "https://raw.githubusercontent.com/$REPO/main/$1" -o "$2" \
-            || warn "Could not fetch $1."
-    fi
+install_asset() {
+    install -m 644 "$SRC/$1" "$2" || warn "Could not install $1 from the release."
 }
 
-fetch_asset assets/onedrive-linux.svg "$ICON_DIR/onedrive-linux.svg"
+install_asset assets/onedrive-linux.svg "$ICON_DIR/onedrive-linux.svg"
 # Overlay emblems for the Dolphin plugin. Installed unconditionally: they are
 # tiny, and a plugin that loads while its icons are missing draws nothing at
 # all, which is indistinguishable from the plugin not working.
 for emblem in onedrive-cloud onedrive-partial onedrive-upload; do
-    fetch_asset "assets/icons/$emblem.svg" "$ICON_DIR/$emblem.svg"
+    install_asset "assets/icons/$emblem.svg" "$ICON_DIR/$emblem.svg"
 done
 
 cat > "$APP_DIR/onedrive-linux.desktop" <<EOF
@@ -367,14 +368,7 @@ if [ "$OVERLAY" = 1 ]; then
 fi
 
 if [ "$OVERLAY" = 1 ]; then
-    # Sources: the working tree with --local, otherwise the release tarball,
-    # which ships extensions/ for exactly this.
-    if [ "$LOCAL" = 1 ]; then
-        OVERLAY_SRC="$PWD/extensions/dolphin"
-    else
-        OVERLAY_SRC="$SRC/extensions/dolphin"
-    fi
-
+    OVERLAY_SRC="$SRC/extensions/dolphin"
     if [ ! -f "$OVERLAY_SRC/CMakeLists.txt" ]; then
         overlay_give_up "plugin sources not found at $OVERLAY_SRC"
     fi

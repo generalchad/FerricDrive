@@ -96,8 +96,9 @@ background request. The flyout shows subsequent activity.
 ### M5 - Packaging and release provenance
 
 CI checks that every crate inherits the workspace version. Release packaging
-validates tags and produces checksums. Release signing, installer provenance,
-repository-name cleanup and artifact smoke tests remain.
+validates tags and produces checksums. Offline installer tests verify the
+FerricDrive URLs and archive checksums. Live download acceptance, release
+signing and artifact smoke tests remain.
 
 ### M6 - Long-running reliability and recovery
 
@@ -217,7 +218,7 @@ is used to make a Linux parity claim.
 
 ## 6. Recommended execution order
 
-1. Correct installer provenance, smoke-test artifacts and sign releases
+1. Verify published downloads, smoke-test artifacts and sign releases
    (R1/R3/R4).
 2. Build the OneDrive parity matrix and finish sustained real-account
    acceptance (A1/O).

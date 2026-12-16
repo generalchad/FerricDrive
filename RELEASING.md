@@ -37,6 +37,11 @@ ONEDRIVE_REQUIRE_FUSE=1 cargo test --workspace
    required operator acceptance. Stop if any required gate is unresolved.
 7. Tag and push `vX.Y.Z`.
 8. Watch the release workflow and inspect the generated archive and checksum.
+   Confirm both appear under `generalchad/FerricDrive` on GitHub. On isolated
+   test accounts run `./install.sh --version vX.Y.Z --no-service` with the
+   published tag and `./install.sh --no-service` for latest. Confirm the
+   checksum succeeds and compare the installed binaries and icons with the
+   expected unpacked release. Record the tag, asset names and results.
 9. Install and uninstall the archive on a clean test account. Check daemon,
    flyout, tray, `odctl`, sign-in, sync, pin/unpin, cache cleanup, and systemd
    startup as applicable.

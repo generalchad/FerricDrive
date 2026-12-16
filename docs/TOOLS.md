@@ -40,9 +40,10 @@ state. The purge path is destructive and requires explicit user approval when
 an agent is asked to run it.
 
 The release workflow packages `onedrive-linux-<tag>-x86_64.tar.gz` and its
-SHA-256 checksum. The current installer still contains the legacy upstream
-repository name in its `REPO` variable; verify or update that before publishing
-FerricDrive releases.
+SHA-256 checksum. Use `./install.sh --version vX.Y.Z` with a published
+FerricDrive tag. To check the download URLs and checksum handling offline,
+run `python3 -B .github/scripts/test_installer.py` from the repository root.
+It uses a temporary home, a fixture archive and a mock download command.
 
 ## 3. Tests
 

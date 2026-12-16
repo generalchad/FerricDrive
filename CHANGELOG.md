@@ -21,6 +21,9 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ### Fixed
 
+- The installer downloads tagged FerricDrive releases and uses the icons
+  from the same archive. It rejects invalid tags and mismatched checksums.
+
 - Files On-Demand rejects changes outside selected folders. Selected folders
   with non-ASCII names keep their children across restarts.
 

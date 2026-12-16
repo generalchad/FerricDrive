@@ -70,14 +70,13 @@ work exists. Historical completed notes remain in `DEVLOG.md`.
 
 ## R. Release and provenance
 
-### R1. Retarget the installer repository
+### R1. Verify the first published FerricDrive release
 
-`install.sh` still downloads from `franzjeger/OneDriveForLinux`. Verify the
-actual FerricDrive release asset URL, update the installer, and add an offline
-argument/URL unit check.
+The installer targets FerricDrive and the offline tests pass against a
+fixture. The public release list was empty during verification.
 
-**Done when:** a clean install fetches FerricDrive's own tagged assets and no
-legacy repository URL remains unless explicitly documented for migration.
+**Done when** a clean test user can install a published tag and the latest
+release using the steps in `RELEASING.md`. Record the tag and asset names.
 
 ### R3. Add release artifact smoke tests
 

@@ -320,8 +320,10 @@ reply acknowledges the request. Later success or failure appears in activity.
 - Cache limits can be exceeded by protected/recent content.
 - FUSE operations surface whole-file hydration/download failure; no partial
   content is presented.
-- Release binaries are not signed, and `install.sh` still names the legacy
-  upstream repository.
+- Release binaries are unsigned. Remote installs verify the FerricDrive
+  archive's SHA-256 manifest before installing its binaries and icons.
+  Missing releases and mismatched checksums stop installation before
+  replacing binaries. Use a known-good local build until resolved.
 - Desktop integration varies by distribution and StatusNotifier implementation.
 - Real-account, long-running, offline/reconnect, and large-drive validation is
   still an ongoing acceptance activity.

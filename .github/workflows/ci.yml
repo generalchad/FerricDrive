@@ -31,6 +31,11 @@ jobs:
       - name: Check workspace versions and release tag validation
         run: python3 -B .github/scripts/test_release_version.py
 
+      - name: Test installer offline
+        run: |
+          bash -n install.sh
+          python3 -B .github/scripts/test_installer.py
+
       - name: Check formatting
         run: cargo fmt --check
 

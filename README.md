@@ -102,11 +102,12 @@ contains the three binaries plus `assets/` and `extensions/`:
 ./install.sh --local
 ```
 
-> [!IMPORTANT]
-> The current `install.sh` still has the legacy
-> `franzjeger/OneDriveForLinux` repository hard-coded for remote release
-> downloads. Review it or use a locally checked-out build before publishing or
-> installing FerricDrive release assets from this repository.
+For a published Linux x86-64 release, `./install.sh` selects the latest
+[FerricDrive release](https://github.com/generalchad/FerricDrive/releases).
+Use `./install.sh --version vX.Y.Z` with a published tag to pin a version.
+If no release is available, use the local checkout instructions above.
+The installer checks the archive against its SHA-256 file before extraction.
+Releases are unsigned. See [the integrity policy](CODE_SIGNING_POLICY.md).
 
 ## Configure Microsoft authentication
 
