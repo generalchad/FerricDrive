@@ -5,9 +5,20 @@ git history. Ready implementation slices live in `docs/TASKS.md`.
 
 ## 1. Vision
 
-Provide a dependable, native Linux OneDrive client that behaves like part of
-the desktop: Files On-Demand, clear sync state, safe uploads, recoverable
-conflicts, and control from the file manager, tray, CLI, and systemd service.
+Provide one dependable, native sync experience across providers and operating
+systems:
+
+1. reach practical capability parity with the Windows OneDrive client on
+   Linux;
+2. provide equivalent functionality for additional cloud providers on Linux;
+3. bring that provider-independent functionality to Windows, including
+   OneDrive, completing the cross-platform loop.
+
+The first priority remains a trustworthy Linux OneDrive client with Files
+On-Demand, clear sync state, safe uploads, recoverable conflicts, and control
+from the file manager, tray, CLI, and the platform's user service. Multi-provider
+and Windows expansion must not weaken the data-safety guarantees established
+for OneDrive on Linux.
 
 ## 2. Decisions locked
 
@@ -26,6 +37,15 @@ conflicts, and control from the file manager, tray, CLI, and systemd service.
    branding and require migration rather than an abrupt rename.
 7. **Checksums are not signatures.** Releases remain unsigned until publisher
    identity and verification are implemented end to end.
+8. **Provider and platform concerns remain independent.** OAuth, remote
+   operations, and change semantics belong to provider adapters; FUSE,
+   Windows Cloud Files, service lifecycle, and shell integration belong to
+   platform adapters.
+9. **A behavior-preserving Graph adapter proves the boundary first.** A
+   provider abstraction is not complete because an interface type exists; it
+   must carry the existing OneDrive implementation without regressions and
+   then support a second provider without spreading special cases through the
+   engine or filesystem backend.
 
 ## 3. Current milestones
 
@@ -39,6 +59,9 @@ conflicts, and control from the file manager, tray, CLI, and systemd service.
 | M5 - Packaging and release provenance | partial |
 | M6 - Long-running reliability and recovery | planned |
 | M7 - Broad platform/install support | planned |
+| M8 - Provider-independent sync core | planned |
+| M9 - Additional providers on Linux | planned |
+| M10 - Windows platform support | planned |
 
 ### M0 - Graph, OAuth, local state
 
@@ -94,16 +117,119 @@ Planned:
 - clarify FUSE permission guidance without unsafe defaults;
 - test signed/provenanced release installation and upgrades.
 
+### M8 - Provider-independent sync core
+
+Planned as soon as Linux recovery and schema/version semantics are trustworthy.
+The design work can begin in parallel, but implementation should not destabilize
+the OneDrive Linux 1.0 path:
+
+- define a provider capability and operation contract for authentication,
+  accounts, roots/drives, change cursors, metadata, revisions, transfers,
+  mutations, quota, and typed failure categories;
+- adapt the existing Graph implementation behind that contract without a
+  user-visible behavior change;
+- remove direct Graph dependencies from synchronization policy and VFS code;
+- add provider and account identity to persisted state through versioned,
+  tested migrations;
+- characterize existing OneDrive behavior before and after the refactor;
+- treat extensibility as a gate: a second provider must not require broad
+  special cases in the sync engine or VFS.
+
+The provider boundary is a prerequisite for simultaneous multi-provider and
+multi-platform work. It should be extracted after Linux recovery and schema
+semantics are dependable, but before a second provider is implemented.
+
+### M9 - Additional providers on Linux
+
+Use one second provider to validate the provider contract end to end before
+adding a broad provider catalog. Google Drive is the preferred first candidate
+because it exercises consumer OAuth, change tokens, revisions, resumable
+uploads, folders, and sharing assumptions that differ from Graph.
+
+The first acceptance target for a second provider is sign-in, selected-root
+sync, change tracking, upload/download, conflict preservation, Files
+On-Demand, restart recovery, and concurrent operation alongside OneDrive.
+Provider-specific completeness follows after the shared path is proven.
+
+### M10 - Windows platform support
+
+Reuse the provider-independent engine and provide Windows-specific integration:
+
+- Windows Cloud Files API in place of Linux FUSE semantics;
+- Windows per-user startup/service lifecycle in place of systemd;
+- a portable local control boundary in place of D-Bus;
+- Windows data-path and credential-storage conventions;
+- shell overlays, context menus, and Windows filesystem attribute mapping;
+- signed MSI/MSIX or equivalent installation, upgrade, and removal.
+
+OneDrive remains the first Windows acceptance target so the same provider can
+validate the original Linux behavior and the new Windows backend. Additional
+providers then use the same platform/provider separation.
+
 ## 4. Release mapping
 
+- **Before every release decision:** user-data safety and recoverability take
+  precedence over adding provider or platform breadth.
 - **0.15.x:** harden and document the implemented system; correct release and
   sync-control semantics.
 - **0.16.x:** recovery and schema/version migration work.
 - **0.17.x:** release integrity and supported desktop/distribution matrix.
-- **1.0:** only after real-account reliability, recoverability, installation,
-  upgrade, and security criteria are met.
+- **Pre-1.0 provider work:** design A1 and begin the behavior-preserving A3
+  extraction once the recovery/schema gates are dependable; do not expose a
+  second provider before the boundary is proven.
+- **1.0 Linux OneDrive:** only after real-account reliability, recoverability,
+  installation, upgrade, and security criteria are met.
+- **1.1.x:** provider-boundary hardening and provider-adapter release surfaces.
+- **1.2.x:** a second, fully exercised provider on Linux and multiple-account
+  support.
+- **2.x:** Windows platform integration and equivalent supported providers.
 
-## 5. Open questions
+These are sequencing targets rather than promises that every future release
+will map one-to-one to a milestone.
+
+## 5. OneDrive parity definition
+
+“1:1 parity” is measured as a capability matrix, not as an undefined list of
+Windows-client details. The matrix must classify each capability as required,
+not applicable to Linux, deferred, or blocked by a provider/platform API.
+
+The initial matrix categories are:
+
+- Files On-Demand, pinning, and freeing space;
+- personal, business, multiple-account, and multiple-drive support;
+- shared files/folders, SharePoint, and Teams libraries;
+- selective sync and folder-backup workflows;
+- sharing and link-management actions;
+- conflict presentation, preservation, and resolution;
+- file-manager overlays, shell/context menus, and system controls;
+- offline behavior, reconnect, throttling, and bandwidth controls;
+- pause/resume, quota, notifications, and progress;
+- create/rename/move/delete/trash semantics;
+- large drives and many-small-file workloads;
+- install, upgrade, uninstall, recovery, and account-removal behavior.
+
+The matrix belongs in a dedicated tracked document before implementation status
+is used to make a Linux parity claim.
+
+## 6. Recommended execution order
+
+1. Complete durable terminal-upload recovery and schema version/migration
+   fixtures (S2/S3).
+2. Exercise conflict recovery, shutdown, restart, and stale-mount behavior
+   end to end (S4/S5/P2).
+3. Correct installer provenance and release version/artifact behavior
+   (R1-R4).
+4. Build the OneDrive parity matrix and finish sustained real-account
+   acceptance (A1/O).
+5. Migrate provider/account persistence and extract the provider contract
+   behavior-preservingly (A2/A3).
+6. Reach the evidence-based Linux OneDrive 1.0 gate.
+7. Add and dogfood one second provider on Linux (A4).
+8. Extract the platform filesystem boundary and add Windows OneDrive (A5/A6).
+9. Add further providers only after the existing provider/platform combinations
+   pass the same recovery and Files On-Demand acceptance suite.
+
+## 7. Open questions
 
 - Should a project-wide FerricDrive rebrand migrate legacy executable, D-Bus,
   systemd, and XDG names, or preserve them indefinitely as compatibility APIs?
@@ -114,11 +240,19 @@ Planned:
 - Which Linux distributions and desktop environments are a release-support
   promise rather than best-effort targets?
 - What trust/signing mechanism should protect release archives?
+- Which Windows API abstraction should own filesystem placeholders, hydration,
+  and shell state while preserving the provider-independent engine?
+- Which second provider is the first implementation target, subject to
+  validating the Google Drive candidate against capability and API constraints?
+- Which parity capabilities require a first-party UI versus a provider/web
+  handoff?
 
-## 6. Risks
+## 8. Risks
 
 The highest risks are user-data loss during rename/delete/conflict handling,
 an unmounted-but-queued local edit, long-lived process leaks, unbounded drive
 metadata, compatibility changes to persisted state, and installer compromise.
-Tasks touching these areas require focused failure-state tests and independent
-review.
+Provider and platform expansion also risks leaking provider concepts throughout
+the core, multiplying conflict implementations, and forcing an incompatible
+database migration. Tasks touching these areas require focused failure-state
+tests and independent review.

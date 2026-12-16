@@ -34,6 +34,19 @@ cross-distribution support should be treated as broad production support.
 Failures and unfinished release/product work are tracked in `ROADMAP.md` and
 `TASKS.md`.
 
+The long-term architecture will preserve the current separation while adding
+two explicit boundaries:
+
+- a provider adapter contract above `sync-engine`, so Graph is one
+  implementation rather than a dependency of synchronization and VFS policy;
+- a platform filesystem integration boundary, so Linux FUSE can later be
+  complemented by the Windows Cloud Files API without duplicating provider or
+  reconciliation logic.
+
+These are planned boundaries, not existing abstractions. The current code is
+intentionally documented as OneDrive-specific until their migrations and
+behavior-preserving extraction are complete.
+
 ## 3. Architecture
 
 ```text
@@ -65,6 +78,28 @@ Failures and unfinished release/product work are tracked in `ROADMAP.md` and
 `graph-client` and `sync-engine` own reusable behavior. The binaries are
 integration surfaces. `vfs` bridges SQLite state and Graph to kernel-visible
 filesystem operations but does not own remote sync policy.
+
+The near-term evolution of this graph is:
+
+```text
+                tray / flyout / CLI
+                        |
+             platform control adapter
+                        |
+                      daemon
+                    /       \
+             sync-engine   platform services
+                |               |
+                |        platform filesystem
+                |
+         provider contract
+         /              \
+  graph-client    future providers
+```
+
+Graph-shaped models must be translated at the provider boundary before entering
+the provider-independent engine. Persisted item IDs must be scoped by provider,
+account, and remote root; a bare remote ID is not globally unique.
 
 ## 4. State and persistence
 
@@ -251,6 +286,10 @@ redesigned.
 - Desktop integration varies by distribution and StatusNotifier implementation.
 - Real-account, long-running, offline/reconnect, and large-drive validation is
   still an ongoing acceptance activity.
+- The current engine, VFS, configuration, and schema are OneDrive-shaped;
+  provider/account identity and a provider abstraction are not implemented.
+- The Linux FUSE implementation is not portable to Windows; Windows placeholder
+  behavior and shell integration require a separate platform backend.
 
 ## 13. Glossary
 

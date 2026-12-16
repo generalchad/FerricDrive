@@ -162,3 +162,70 @@ without exposing account data, and tests bound any growth mechanism.
 
 These require human/operator confirmation; automated tests are necessary but
 not a substitute.
+
+## A. Provider and platform architecture
+
+Complete sections R, S, and P before beginning A2. A1 can run in parallel as a
+planning and contract-design exercise, but it must not turn into an
+unvalidated multi-provider rewrite.
+
+### A1. Define the OneDrive parity matrix
+
+Create a tracked capability matrix for the Windows OneDrive comparison. Include
+Files On-Demand, accounts/drives, sharing, selective sync, conflicts, shell
+integration, offline behavior, controls, trash semantics, scale, and lifecycle
+operations.
+
+**Done when:** each capability has an explicit owner, support target, evidence
+test, and status: complete, required, not applicable, deferred, or API-blocked.
+
+### A2. Version provider and account identity in persistence
+
+Extend the schema design before implementing a second provider. Existing item,
+change-cursor, transfer, cache, and queue state must be associated with a
+provider and account/root without relying on OneDrive-shaped item IDs.
+
+**Done when:** schema migrations preserve a current OneDrive database, old and
+new fixtures pass, and no runtime path assumes one global provider identity.
+
+### A3. Extract a provider contract
+
+Define one internal contract covering authentication, account/root discovery,
+change cursors, metadata, revisions, transfer ranges/sessions, mutations, quota,
+capabilities, and provider-neutral errors. Adapt the existing Graph client to
+that contract first.
+
+**Done when:** the sync engine and VFS do not depend directly on
+`graph-client`; all existing OneDrive tests pass; and the refactor does not
+change persisted behavior or user-visible semantics.
+
+### A4. Prove the second-provider boundary
+
+Implement one second Linux provider after A2 and A3. Google Drive is the
+preferred candidate, subject to capability validation. The first slice covers
+auth, selected-root listing, changes, metadata, upload/download, conflict
+preservation, restart recovery, and concurrent use with OneDrive.
+
+**Done when:** it exercises the shared engine and VFS path without provider
+branches spreading across either crate, and the provider has end-to-end
+failure/recovery tests.
+
+### A5. Extract the platform filesystem boundary
+
+Before Windows implementation, separate portable synchronization policy from
+Linux FUSE-specific inode, mount, xattr, POSIX, and symlink semantics.
+
+**Done when:** the daemon can depend on a platform filesystem abstraction, the
+existing FUSE suite remains unchanged at the behavioral level, and Windows
+Cloud Files requirements can be mapped without importing them into the provider
+contract.
+
+### A6. Add the Windows platform backend
+
+Implement the Windows Cloud Files integration and Windows-specific service,
+IPC, state paths, shell integration, and installer after A5. Use OneDrive as
+the first Windows provider.
+
+**Done when:** OneDrive passes the same provider acceptance suite on both
+platforms, with documented Windows-specific filesystem limitations and a
+signed install/upgrade/uninstall path.

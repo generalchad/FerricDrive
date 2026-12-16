@@ -10,6 +10,9 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 - Added an engineering, architecture, planning, task, and tooling documentation
   structure and aligned the user documentation with implemented behavior.
+- Documented the staged path from Linux OneDrive parity through a
+  provider-independent engine, additional Linux providers, and Windows
+  platform support.
 
 ## [0.15.0] - 2026-09-12
 

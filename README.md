@@ -14,6 +14,13 @@ pinned or freed.
 > implemented, but live-account dogfooding, recovery tooling, release
 > provenance, and broad distribution support are still in progress.
 
+The long-term goal is a shared sync engine with practical Windows OneDrive
+capability parity on Linux, equivalent functionality for additional Linux
+cloud providers, and the same provider functionality on Windows. Provider
+support and filesystem integration are separate boundaries: the current
+implementation is Linux/OneDrive-first, and multi-provider and Windows support
+remain roadmap work.
+
 ## Features
 
 - **Files On-Demand through FUSE.** Remote files appear in the sync directory
@@ -51,7 +58,8 @@ crates/
 ```
 
 See [`docs/CONTEXT.md`](docs/CONTEXT.md) for state locations, data flow,
-invariants, and known limitations.
+invariants, and known limitations. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for
+the staged Linux parity, provider abstraction, and Windows platform plan.
 
 ## Prerequisites
 
