@@ -130,7 +130,8 @@ async fn main() -> Result<()> {
             std::time::Duration::from_secs(config.upload_debounce_secs),
         )
         .await
-        .context("create FUSE filesystem")?;
+        .context("create FUSE filesystem")?
+        .with_sync_folders(config.sync_folders.clone());
         pending_uploads = Some(fs.pending_uploads());
         if config.upload_debounce_secs > 0 {
             info!(

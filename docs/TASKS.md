@@ -93,12 +93,6 @@ workflow integration.
 
 ## P. Platform and product
 
-### P1. Verify selected-folder behavior in FUSE
-
-**Done when:** remote and local event tests prove unselected folders remain
-absent and untouched in OneDrive, and the stale comment in
-`sync-engine/src/config.rs` is corrected.
-
 ### P3. Establish support matrix
 
 **Done when:** docs and CI identify tested distributions, desktop tray

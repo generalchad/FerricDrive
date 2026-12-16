@@ -196,8 +196,10 @@ are sent through Graph. This mode does not mount FUSE.
 
 `sync_folders` selects top-level remote folders. If non-empty, unselected items
 are not recorded in the mount/database by the delta path and are left untouched
-in OneDrive. Selective reconciliation removes stale selected-folder database
-entries after a full sync.
+in OneDrive. Selection is applied before workers start and checked again on
+mount operations and explicit uploads. Moving an item outside the selection
+on OneDrive removes its stale listing while preserving queued edits. A blocked
+mount operation returns permission denied before any Graph mutation.
 
 `excluded_patterns` filters local and remote names. Matching is
 case-insensitive, and FUSE enforces exclusions even though the ordinary local

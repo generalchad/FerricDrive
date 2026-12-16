@@ -58,6 +58,7 @@ impl SyncEngine {
     /// Upload a local path to OneDrive.
     /// Holds a per-item lock (if item exists in DB) to prevent concurrent operations.
     pub async fn upload_item(&self, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_selected(path), "file outside selected folders");
         // Acquire per-item lock if this file is already tracked.
         let existing_item = self.db.get_item_by_path(path).await?;
         let existing_id = existing_item.as_ref().map(|i| i.id.clone());
@@ -83,6 +84,10 @@ impl SyncEngine {
         let parent_id = if let Some(db_item) = self.db.get_item_by_path(parent_path).await? {
             db_item.id
         } else {
+            anyhow::ensure!(
+                self.config.sync_folders.is_empty() || parent_path == self.config.sync_dir,
+                "selected parent folder unavailable"
+            );
             // Fall back to drive root
             let root = self.graph.get_drive_root().await?;
             root.id
@@ -168,6 +173,10 @@ impl SyncEngine {
         let parent_id = if let Some(db_item) = self.db.get_item_by_path(parent_path).await? {
             db_item.id
         } else {
+            anyhow::ensure!(
+                self.config.sync_folders.is_empty() || parent_path == self.config.sync_dir,
+                "selected parent folder unavailable"
+            );
             self.graph.get_drive_root().await?.id
         };
 
@@ -184,6 +193,30 @@ mod tests {
     use crate::engine::test_support::engine;
     use std::fs;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn unselected_watcher_events_and_explicit_uploads_leave_graph_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let mut engine = engine(temp.path(), &server.uri());
+        let config = Arc::make_mut(&mut engine.config);
+        config.on_demand = false;
+        config.sync_folders = vec!["Work".into()];
+        let path = config.sync_dir.join("Work-old/document");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"local").unwrap();
+        for kind in [
+            notify::EventKind::Create(notify::event::CreateKind::File),
+            notify::EventKind::Remove(notify::event::RemoveKind::File),
+        ] {
+            engine
+                .handle_local_event(notify::Event::new(kind).add_path(path.clone()))
+                .await;
+        }
+        assert!(engine.upload_item(&path).await.is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(fs::read(path).unwrap(), b"local");
+    }
 
     #[tokio::test]
     async fn requested_upload_reports_background_failure() {

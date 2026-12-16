@@ -1235,6 +1235,14 @@ async fn edit_fixture(
     root: &Path,
     server: &MockServer,
 ) -> (Arc<Database>, Arc<SyncEngine>, vfs::OneDriveFS) {
+    selected_fixture(root, server, vec![]).await
+}
+
+async fn selected_fixture(
+    root: &Path,
+    server: &MockServer,
+    folders: Vec<String>,
+) -> (Arc<Database>, Arc<SyncEngine>, vfs::OneDriveFS) {
     let mount = root.join("mount");
     std::fs::create_dir_all(&mount).unwrap();
     let db = Arc::new(Database::open(&root.join("items.db")).unwrap());
@@ -1250,9 +1258,11 @@ async fn edit_fixture(
         root.join("auth.json"),
     ));
     let cache = root.join("cache");
+    let mut config = test_config(&mount);
+    config.sync_folders = folders.clone();
     let engine = Arc::new(
         SyncEngine::new(
-            Arc::new(test_config(&mount)),
+            Arc::new(config),
             db.clone(),
             graph.clone(),
             auth,
@@ -1269,7 +1279,8 @@ async fn edit_fixture(
         Duration::from_secs(900),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_sync_folders(folders);
     (db, engine, fs)
 }
 
@@ -1622,4 +1633,60 @@ async fn replacement_uses_the_target_revision_and_recovers_conflicts() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selective_mount_rejects_out_of_scope_mutations_before_graph() {
+    if !fuse_available().await {
+        skip("no /dev/fuse or fusermount3 available");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let server = mock_graph().await;
+    let (db, engine, fs) = selected_fixture(root.path(), &server, vec!["Café".into()]).await;
+    let items = serde_json::from_value(serde_json::json!([
+        {"id":"keep","name":"Café","folder":{},"parentReference":{"id":"root","path":"/drive/root:"}},
+        {"id":"visible","name":"doc","file":{},"parentReference":{"id":"keep","path":"/drive/root:/Café"}},
+        {"id":"drop","name":"Café-old","folder":{},"parentReference":{"id":"root","path":"/drive/root:"}},
+        {"id":"hidden","name":"doc","file":{},"parentReference":{"id":"drop","path":"/drive/root:/Café-old"}}
+    ])).unwrap();
+    engine.handle_delta(items).await;
+    for id in ["drop", "hidden"] {
+        assert!(db.get_item_by_id(id).await.unwrap().is_none());
+    }
+    engine.prune_unselected().await;
+    let mount = root.path().join("mount");
+    let handle = fuse3::raw::Session::new(fuse3::MountOptions::default())
+        .mount_with_unprivileged(fs, &mount)
+        .await
+        .unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        let doc = mount.join("Café/doc");
+        assert!(doc.is_file());
+        assert!(!mount.join("Café-old").exists());
+        assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 1);
+        for error in [
+            std::fs::create_dir(mount.join("Café-old")).unwrap_err(),
+            std::fs::write(mount.join("other"), NEW_CONTENT).unwrap_err(),
+            std::fs::rename(&doc, mount.join("outside")).unwrap_err(),
+            std::os::unix::fs::symlink("Café", mount.join("link")).unwrap_err(),
+        ] {
+            assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+        }
+        assert!(doc.is_file());
+        let draft = mount.join("Café/draft");
+        std::fs::write(&draft, NEW_CONTENT).unwrap();
+        assert_eq!(std::fs::read(&draft).unwrap(), NEW_CONTENT);
+        std::fs::remove_file(&draft).unwrap();
+    })
+    .await;
+    handle.unmount().await.unwrap();
+    result.unwrap();
+    let moved = serde_json::from_value(serde_json::json!([
+        {"id":"visible","name":"doc","file":{},"parentReference":{"id":"drop","path":"/drive/root:/Café-old"}}
+    ])).unwrap();
+    engine.handle_delta(moved).await;
+    assert!(db.get_item_by_id("visible").await.unwrap().is_none());
+    assert_eq!(engine.pending_uploads().await, 0);
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

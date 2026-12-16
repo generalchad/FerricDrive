@@ -87,8 +87,7 @@ pub struct Config {
 
     /// If non-empty, only sync items whose OneDrive path starts with one of
     /// these top-level folder names (e.g. ["Projects", "Documents"]).
-    /// Items outside these folders are recorded in the DB but never downloaded.
-    /// Ignored when on_demand = true.
+    /// Both sync modes omit unselected items and leave them on OneDrive.
     #[serde(default = "default_sync_folders")]
     pub sync_folders: Vec<String>,
 

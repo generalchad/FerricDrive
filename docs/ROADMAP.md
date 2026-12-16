@@ -76,8 +76,9 @@ exclusions, and non-FUSE downloads are implemented.
 ### M2 - FUSE Files On-Demand
 
 Placeholders, hydration, cache-backed writes, pin/unpin, xattrs, POSIX modes,
-local symlinks, and bounded inode tables are implemented. Remaining work is
-stress and live-account validation rather than a major missing subsystem.
+local symlinks, and bounded inode tables are implemented. A mount test
+covers selected folders and verifies that mutations outside the selection fail.
+Stress and live-account validation remain open.
 
 ### M3 - Safe transfer recovery
 

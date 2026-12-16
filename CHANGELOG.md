@@ -21,6 +21,9 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ### Fixed
 
+- Files On-Demand rejects changes outside selected folders. Selected folders
+  with non-ASCII names keep their children across restarts.
+
 - A clean daemon restart now releases the PID lock even when another process
   briefly holds a copy of the file descriptor.
 

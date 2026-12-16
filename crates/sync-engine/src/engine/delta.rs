@@ -102,8 +102,7 @@ impl SyncEngine {
     /// Returns the set of item IDs seen (used for full-sync reconciliation).
     pub async fn handle_delta(&self, changes: Vec<DriveItem>) -> std::collections::HashSet<String> {
         let mut seen_ids = std::collections::HashSet::with_capacity(changes.len());
-        // Items that only need a DB record (outside sync_folders, or on-demand
-        // placeholders) are collected and written in a single transaction. Doing
+        // On-demand placeholders are written in a single transaction. Doing
         // this one-by-one costs an fsync per item, which dominates a first sync.
         let mut db_batch: Vec<DbItem> = Vec::new();
 
@@ -126,6 +125,7 @@ impl SyncEngine {
             error!("Cannot verify pending edits, skipping delta changes");
             return changes.into_iter().map(|item| item.id).collect();
         };
+        let mut outside = std::collections::HashSet::new();
         for item in changes {
             seen_ids.insert(item.id.clone());
             if protected.contains(&item.id) {
@@ -144,6 +144,9 @@ impl SyncEngine {
                     }
                 }
                 if let Ok(Some(db_item)) = self.db.get_item_by_id(&item.id).await {
+                    if !self.is_selected(&db_item.local_path) {
+                        continue;
+                    }
                     info!("Remote delete: {:?}", db_item.local_path);
                     if let Err(e) = self
                         .remove_local(&db_item.local_path, db_item.is_folder)
@@ -162,25 +165,24 @@ impl SyncEngine {
                 continue;
             }
 
+            if !self.config.sync_folders.is_empty() {
+                let Ok(path) = self.item_local_path(&item) else {
+                    continue;
+                };
+                if !self.is_selected(&path) {
+                    outside.insert(item.id);
+                    continue;
+                }
+                // A later occurrence in this delta can move the item back.
+                outside.remove(&item.id);
+            }
+
             // Exclusions apply to what comes down as well as what goes up.
             // Without this, patterns like "*.tmp" and ".~lock.*" filter the
             // upload direction only, and every editor artefact anyone else's
             // machine has ever synced still shows up in the mount.
             if crate::filters::is_excluded_name(&item.name, &self.config.excluded_patterns) {
                 continue;
-            }
-
-            // Folder selection. An unselected item is not recorded at all, so
-            // in on-demand mode it never appears in the mount — which is what
-            // "don't sync this folder" has to mean when nothing is downloaded
-            // until it is opened. It stays untouched on OneDrive.
-            if !self.config.sync_folders.is_empty() {
-                match self.item_local_path(&item) {
-                    Ok(local_path) if !self.is_selected(&local_path) => continue,
-                    // A path we cannot resolve is left to the normal path below
-                    // rather than silently dropped.
-                    _ => {}
-                }
             }
 
             // On-demand, unpinned items are pure metadata: a folder row or a
@@ -238,6 +240,9 @@ impl SyncEngine {
             }
         }
 
+        if let Err(e) = self.db.forget_unselected(outside).await {
+            error!("Could not remove stale selection metadata: {e}");
+        }
         seen_ids
     }
 
@@ -257,6 +262,9 @@ impl SyncEngine {
         }
 
         let local_path = self.item_local_path(item)?;
+        if !self.is_selected(&local_path) {
+            return Ok(());
+        }
 
         if item.is_folder() {
             // In on_demand mode the FUSE fs is mounted at sync_dir — don't write
@@ -515,7 +523,10 @@ impl SyncEngine {
             return;
         };
         for db_item in all_db_items {
-            if seen_ids.contains(&db_item.id) || protected.contains(&db_item.id) {
+            if !self.is_selected(&db_item.local_path)
+                || seen_ids.contains(&db_item.id)
+                || protected.contains(&db_item.id)
+            {
                 continue;
             }
             // Local-only items (created via FUSE, upload still pending) have

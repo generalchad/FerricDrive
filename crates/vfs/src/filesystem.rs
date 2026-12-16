@@ -84,6 +84,7 @@ pub struct OneDriveFS {
     /// like. In on-demand mode the local watcher does not run, so this is the
     /// only place the exclusions are enforced on the way out.
     excluded_patterns: Vec<String>,
+    sync_folders: Vec<String>,
     /// Short-lived cache of folder aggregate states, keyed by item ID.
     ///
     /// A file manager showing sync-state emblems asks for this attribute on
@@ -153,6 +154,7 @@ impl OneDriveFS {
             open_files: RwLock::new(BTreeMap::new()),
             dirty_fhs: RwLock::new(HashMap::new()),
             excluded_patterns,
+            sync_folders: Vec::new(),
             folder_state_cache: RwLock::new(HashMap::new()),
             modes: Arc::new(std::sync::RwLock::new(modes)),
             fh_counter: AtomicU64::new(1),
@@ -164,6 +166,27 @@ impl OneDriveFS {
             pending: Arc::new(crate::pending::PendingUploads::new()),
             upload_debounce,
         })
+    }
+
+    pub fn with_sync_folders(mut self, folders: Vec<String>) -> Self {
+        self.sync_folders = folders;
+        self
+    }
+
+    fn selected(&self, path: &std::path::Path) -> bool {
+        sync_engine::filters::is_selected_path(&self.sync_dir, &self.sync_folders, path)
+    }
+
+    async fn child_path(&self, parent: u64, name: &OsStr) -> FuseResult<std::path::PathBuf> {
+        let path = self
+            .inode_to_path(parent)
+            .await
+            .ok_or(libc::ENOENT)?
+            .join(name);
+        if !self.selected(&path) {
+            return Err(libc::EACCES.into());
+        }
+        Ok(path)
     }
 
     /// The queue of edits waiting to upload.
@@ -196,6 +219,8 @@ impl OneDriveFS {
     async fn schedule_edit(&self, id: String) -> FuseResult<()> {
         let cache_path = self.cache_dir.join(&id);
         let exclusions = self.excluded_patterns.clone();
+        let folders = self.sync_folders.clone();
+        let root = self.sync_dir.clone();
         let graph = Arc::clone(&self.graph);
         let db = Arc::clone(&self.db);
         // Needed to adopt the real OneDrive ID once the upload of a
@@ -252,7 +277,9 @@ impl OneDriveFS {
             let Ok(Some(item)) = db.get_item_by_id(&waiter_id).await else {
                 return;
             };
-            if sync_engine::is_excluded_name(&item.name, &exclusions) {
+            if !sync_engine::filters::is_selected_path(&root, &folders, &item.local_path)
+                || sync_engine::is_excluded_name(&item.name, &exclusions)
+            {
                 let _ = db
                     .retry_edit(&entry, chrono::Duration::zero(), "Upload excluded".into())
                     .await;
@@ -662,7 +689,12 @@ impl OneDriveFS {
     async fn resolve_item(&self, inode: u64) -> Option<DbItem> {
         let map = self.inodes.read().await;
         let item_id = map.get(&inode).map(|e| e.item_id.clone())?;
-        self.db.get_item_by_id(&item_id).await.ok().flatten()
+        self.db
+            .get_item_by_id(&item_id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|item| self.selected(&item.local_path))
     }
 
     async fn attr_for_inode(&self, inode: u64) -> Option<FileAttr> {
@@ -747,6 +779,9 @@ impl Filesystem for OneDriveFS {
 
     async fn lookup(&self, _req: Request, parent: u64, name: &OsStr) -> FuseResult<ReplyEntry> {
         let name_str = name.to_string_lossy();
+        if !self.sync_folders.is_empty() && self.child_path(parent, name).await.is_err() {
+            return Err(libc::ENOENT.into());
+        }
         debug!("lookup parent={parent} name={name_str}");
 
         let parent_drive_id = match self.drive_parent_id(parent).await {
@@ -934,7 +969,10 @@ impl Filesystem for OneDriveFS {
         }));
 
         let mut entry_offset = 3i64;
-        for item in &children {
+        for item in children
+            .iter()
+            .filter(|item| self.selected(&item.local_path))
+        {
             let ino = self.get_or_create_inode(&item.id).await;
             let kind = if item.is_folder {
                 FileType::Directory
@@ -954,6 +992,9 @@ impl Filesystem for OneDriveFS {
         if let Some(parent_path) = self.inode_to_path(inode).await {
             if let Ok(symlinks) = self.db.get_symlinks_in(&parent_path).await {
                 for (name, target) in symlinks {
+                    if !self.selected(&parent_path.join(&name)) {
+                        continue;
+                    }
                     let ino = self
                         .get_or_create_symlink_inode(inode, &name, &target)
                         .await;
@@ -1031,7 +1072,10 @@ impl Filesystem for OneDriveFS {
         }));
 
         let mut entry_offset = 3i64;
-        for item in &children {
+        for item in children
+            .iter()
+            .filter(|item| self.selected(&item.local_path))
+        {
             let ino = self.get_or_create_inode(&item.id).await;
             let kind = if item.is_folder {
                 FileType::Directory
@@ -1056,6 +1100,9 @@ impl Filesystem for OneDriveFS {
         if let Some(parent_path) = self.inode_to_path(inode).await {
             if let Ok(symlinks) = self.db.get_symlinks_in(&parent_path).await {
                 for (name, target) in symlinks {
+                    if !self.selected(&parent_path.join(&name)) {
+                        continue;
+                    }
                     let ino = self
                         .get_or_create_symlink_inode(inode, &name, &target)
                         .await;
@@ -1299,6 +1346,7 @@ impl Filesystem for OneDriveFS {
         _mode: u32,
         _umask: u32,
     ) -> FuseResult<ReplyEntry> {
+        let local_path = self.child_path(parent, name).await?;
         let name_str = name.to_string_lossy().to_string();
         debug!("mkdir parent={parent} name={name_str}");
 
@@ -1326,12 +1374,6 @@ impl Filesystem for OneDriveFS {
                 libc::EIO
             })?;
 
-        // Build full local_path from parent's path, not just sync_dir + name.
-        let parent_path = self
-            .inode_to_path(parent)
-            .await
-            .unwrap_or_else(|| self.sync_dir.clone());
-        let local_path = parent_path.join(&name_str);
         let db_item = sync_engine::DbItem {
             id: folder.id.clone(),
             local_path: local_path.clone(),
@@ -1377,6 +1419,7 @@ impl Filesystem for OneDriveFS {
     }
 
     async fn unlink(&self, _req: Request, parent: u64, name: &OsStr) -> FuseResult<()> {
+        self.child_path(parent, name).await?;
         let name_str = name.to_string_lossy();
         debug!("unlink parent={parent} name={name_str}");
 
@@ -1433,6 +1476,7 @@ impl Filesystem for OneDriveFS {
     }
 
     async fn rmdir(&self, _req: Request, parent: u64, name: &OsStr) -> FuseResult<()> {
+        self.child_path(parent, name).await?;
         let name_str = name.to_string_lossy();
         debug!("rmdir parent={parent} name={name_str}");
 
@@ -1479,6 +1523,8 @@ impl Filesystem for OneDriveFS {
         parent: u64,
         name: &OsStr,
     ) -> FuseResult<()> {
+        self.child_path(origin_parent, origin_name).await?;
+        let new_local_path = self.child_path(parent, name).await?;
         let old_name = origin_name.to_string_lossy();
         let new_name = name.to_string_lossy();
         debug!("rename {old_name} -> {new_name}");
@@ -1498,8 +1544,6 @@ impl Filesystem for OneDriveFS {
             .await
             .map_err(|_| libc::EIO)?
             .ok_or(libc::ENOENT)?;
-        let new_parent_path = self.inode_to_path(parent).await.ok_or(libc::ENOENT)?;
-        let new_local_path = new_parent_path.join(new_name.as_ref());
         if let Some(dest) = self
             .db
             .get_child_by_name(&new_parent_drive_id, &new_name)
@@ -1655,6 +1699,7 @@ impl Filesystem for OneDriveFS {
         _mode: u32,
         _flags: u32,
     ) -> FuseResult<ReplyCreated> {
+        let local_path = self.child_path(parent, name).await?;
         let name_str = name.to_string_lossy().to_string();
         debug!("create parent={parent} name={name_str}");
 
@@ -1662,13 +1707,6 @@ impl Filesystem for OneDriveFS {
             Some(id) => id,
             None => self.graph.get_drive_root().await.map_err(|_| libc::EIO)?.id,
         };
-
-        // Build full local_path from parent's path.
-        let parent_path = self
-            .inode_to_path(parent)
-            .await
-            .unwrap_or_else(|| self.sync_dir.clone());
-        let local_path = parent_path.join(&name_str);
 
         // Local-first create: assign a temporary item ID, create the cache file
         // immediately, and upload in the background. This matches Mac OneDrive
@@ -1766,6 +1804,7 @@ impl Filesystem for OneDriveFS {
         name: &OsStr,
         link: &OsStr,
     ) -> FuseResult<ReplyEntry> {
+        self.child_path(parent, name).await?;
         let name_str = name.to_string_lossy().to_string();
         let target = link.to_string_lossy().to_string();
         debug!("symlink parent={parent} name={name_str} -> {target}");

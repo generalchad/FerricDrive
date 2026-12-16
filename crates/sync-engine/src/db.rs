@@ -623,6 +623,32 @@ impl Database {
         .await
     }
 
+    /// A delta can move a previously selected item out of view. Remove
+    /// only clean metadata, without touching local files or queued edits.
+    pub(crate) async fn forget_unselected(
+        &self,
+        ids: std::collections::HashSet<String>,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut remove = tx.prepare(
+                    "DELETE FROM items WHERE id=?1
+                     AND NOT EXISTS (SELECT 1 FROM upload_queue WHERE item_id=?1)
+                     AND NOT EXISTS (SELECT 1 FROM failed_uploads WHERE item_id=?1 AND snapshot IS NULL)"
+                )?;
+                for id in ids {
+                    remove.execute([id])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
     /// Delete every item that is not inside one of `folders`.
     ///
     /// Comparison is by literal prefix rather than GLOB: folder names come from
@@ -641,7 +667,7 @@ impl Database {
             let prefix = format!("{exact}/");
             clauses.push("(local_path = ? OR substr(local_path, 1, ?) = ?)");
             args.push(Value::from(exact));
-            args.push(Value::from(prefix.len() as i64));
+            args.push(Value::from(prefix.chars().count() as i64));
             args.push(Value::from(prefix));
         }
         // Keep the sync directory row itself: it is the mount root.

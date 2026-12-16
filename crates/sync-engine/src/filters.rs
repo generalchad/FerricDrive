@@ -4,6 +4,24 @@
 //! clearing out items that a newly added pattern now excludes, and the FUSE
 //! layer needs it on the upload path.
 
+use std::path::{Component, Path};
+
+/// Compare whole components so a sibling sharing a prefix is never selected.
+pub fn is_selected_path(root: &Path, folders: &[String], path: &Path) -> bool {
+    if folders.is_empty() || path == root {
+        return true;
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = relative.components();
+    let Some(Component::Normal(first)) = parts.next() else {
+        return false;
+    };
+    folders.iter().any(|name| first == name.as_str())
+        && parts.all(|part| matches!(part, Component::Normal(_)))
+}
+
 /// Whether a file name matches any exclusion pattern.
 ///
 /// In on-demand mode the local filesystem watcher does not run, so this is the

@@ -97,6 +97,10 @@ impl SyncEngine {
     /// Spawn background tasks: remote delta poller + local filesystem watcher.
     pub async fn start(self: Arc<Self>) -> anyhow::Result<()> {
         self.db.restart_edits().await?;
+        // Apply the folder selection before anything else: a folder deselected
+        // in settings should be gone by the time the mount is served, not after
+        // the next sync pass.
+        self.prune_unselected().await;
         let engine_remote = Arc::clone(&self);
         let engine_local = Arc::clone(&self);
 
@@ -145,11 +149,6 @@ impl SyncEngine {
                 }
             });
         }
-
-        // Apply the folder selection before anything else: a folder deselected
-        // in settings should be gone by the time the mount is served, not after
-        // the next sync pass.
-        self.prune_unselected().await;
 
         // Upload retry queue — drains failed uploads regardless of mode, since
         // both the FUSE write path and the local watcher feed it.
@@ -301,13 +300,11 @@ impl SyncEngine {
     /// recorded at all, so in on-demand mode it does not appear in the mount.
     /// The sync directory itself is always in, or the mount would have no root.
     pub fn is_selected(&self, local_path: &Path) -> bool {
-        if self.config.sync_folders.is_empty() || local_path == self.config.sync_dir {
-            return true;
-        }
-        self.config
-            .sync_folders
-            .iter()
-            .any(|folder| local_path.starts_with(self.config.sync_dir.join(folder)))
+        crate::filters::is_selected_path(
+            &self.config.sync_dir,
+            &self.config.sync_folders,
+            local_path,
+        )
     }
 
     /// Forget everything outside the current selection, and drop the cache

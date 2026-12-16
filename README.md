@@ -150,7 +150,9 @@ sync_folders = ["Documents", "Projects"]
 ```
 
 When non-empty, the delta path records only selected top-level folders and their
-descendants. Unselected folders remain untouched in OneDrive.
+descendants. Unselected folders remain untouched in OneDrive. In Files
+On-Demand, creating or moving files outside that selection returns permission
+denied. Save inside a selected folder or update the selection and restart.
 
 `auth_method` accepts:
 
