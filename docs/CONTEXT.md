@@ -278,10 +278,10 @@ the tray/flyout does not send the full item table over D-Bus. Pin/unpin and
 force-sync spawn work and return immediately; callers must observe later state
 for completion.
 
-`odctl sync [PATH]` uploads the named file. With no path it currently targets
-the configured sync directory itself, which is not the same as a forced full
-delta pass. Prefer the delta poll for whole-drive refresh until this command is
-redesigned.
+`odctl sync PATH` requires one regular file. The CLI resolves relative paths
+and rejects missing files and directories before connecting. The existing
+`ForceSync` method also checks the absolute file path before dispatch. Its
+reply acknowledges the request. Later success or failure appears in activity.
 
 ## 12. Known limitations
 

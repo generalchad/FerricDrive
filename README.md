@@ -222,9 +222,9 @@ odctl sync ~/OneDrive/Documents/report.docx
 ```
 
 Pin, unpin, and sync requests are acknowledged after background work is queued;
-use `odctl status` or the flyout to observe completion. `odctl sync` is
-currently file-oriented. Calling it without a path is not a reliable full-drive
-delta refresh and is tracked for redesign.
+use `odctl status` or the flyout to observe completion. `odctl sync PATH`
+requires one regular file. Omitting the path or supplying a directory returns
+an error. Whole-drive changes arrive through normal delta polling.
 
 ### Recover a stopped upload
 

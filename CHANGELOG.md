@@ -13,6 +13,9 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ### Changed
 
+- `odctl sync` requires a file path and reports that the background upload
+  was requested. Directories are rejected.
+
 - Sync database upgrades now roll back on failure. FerricDrive refuses to
   open a newer schema and asks for a compatible build.
 

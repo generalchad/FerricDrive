@@ -99,14 +99,6 @@ workflow integration.
 
 ## S. Sync safety and recovery
 
-### S1. Redesign `odctl sync` with no path
-
-It currently targets the sync directory as a file upload target, not a full
-delta or complete queue drain.
-
-**Done when:** the command has one documented outcome, rejects directories if
-file-only, and reports asynchronous completion without claiming success early.
-
 ### S4. Exercise conflict recovery end to end
 
 **Done when:** local edit plus remote edit is tested through FUSE, a preserved

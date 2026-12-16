@@ -43,11 +43,23 @@ impl SyncEngine {
 
     // ── Core sync operations ───────────────────────────────────────────────────
 
+    /// ForceSync acknowledges dispatch. Report later errors through the same
+    /// activity stream as successful uploads, without exposing Graph details.
+    pub async fn upload_requested_file(&self, path: &Path) {
+        if self.upload_item(path).await.is_err() {
+            error!("Requested file upload failed");
+            let _ = self.event_tx.send(SyncEvent::ItemStateChanged {
+                path: path.to_owned(),
+                state: SyncState::Error("Requested upload failed".into()),
+            });
+        }
+    }
+
     /// Upload a local path to OneDrive.
     /// Holds a per-item lock (if item exists in DB) to prevent concurrent operations.
     pub async fn upload_item(&self, path: &Path) -> anyhow::Result<()> {
         // Acquire per-item lock if this file is already tracked.
-        let existing_item = self.db.get_item_by_path(path).await.ok().flatten();
+        let existing_item = self.db.get_item_by_path(path).await?;
         let existing_id = existing_item.as_ref().map(|i| i.id.clone());
         let e_tag = existing_item.as_ref().and_then(|i| i.etag.clone());
 
@@ -96,7 +108,7 @@ impl SyncEngine {
         }) {
             warn!("Failed to send ItemStateChanged event: {e}");
         }
-        info!("Uploaded {:?}", path);
+        info!("File uploaded");
         Ok(())
     }
 
@@ -163,5 +175,32 @@ impl SyncEngine {
         let db_item = self.drive_item_to_db(&folder_item, path, false);
         self.db.upsert_item(&db_item).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::test_support::engine;
+    use std::fs;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn requested_upload_reports_background_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let engine = engine(tmp.path(), &server.uri());
+        let mut events = engine.subscribe();
+        let file = engine.config.sync_dir.join("doc");
+        fs::write(&file, b"edit").unwrap();
+        engine.upload_requested_file(&file).await;
+        assert!(
+            matches!(events.try_recv(), Ok(SyncEvent::ItemStateChanged { path, state: SyncState::Error(_) }) if path == file)
+        );
     }
 }

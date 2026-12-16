@@ -87,13 +87,19 @@ impl OneDriveInterface {
     }
 
     async fn force_sync(&self, path: String) -> zbus::fdo::Result<()> {
-        info!("D-Bus: ForceSync {path}");
+        let path = std::path::PathBuf::from(path);
+        if !path.is_absolute()
+            || !tokio::fs::symlink_metadata(&path)
+                .await
+                .is_ok_and(|m| m.is_file())
+        {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "ForceSync requires an absolute path to a regular file".into(),
+            ));
+        }
         let engine = Arc::clone(&self.engine);
-        let p = std::path::PathBuf::from(path);
         tokio::spawn(async move {
-            if let Err(e) = engine.upload_item(&p).await {
-                tracing::error!("ForceSync error: {e}");
-            }
+            engine.upload_requested_file(&path).await;
         });
         Ok(())
     }
@@ -302,6 +308,22 @@ mod tests {
             },
             db,
         )
+    }
+
+    #[tokio::test]
+    async fn force_sync_rejects_invalid_requests_before_acknowledgement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, _) = interface(dir.path());
+        for path in [
+            dir.path().join("sync"),
+            dir.path().join("absent"),
+            "relative".into(),
+        ] {
+            assert!(matches!(
+                api.force_sync(path.to_str().unwrap().into()).await,
+                Err(zbus::fdo::Error::InvalidArgs(_))
+            ));
+        }
     }
 
     #[tokio::test]

@@ -89,8 +89,8 @@ implemented. Stopped uploads have durable records and local export via
 ### M4 - Desktop and CLI controls
 
 The tray, egui flyout, settings, status, quota, recent activity, notifications,
-Dolphin overlays, and `odctl` are implemented. The no-argument `odctl sync`
-behavior and async action reporting need clarification.
+Dolphin overlays, and `odctl` are implemented. `odctl sync` requires a file path and acknowledges a
+background request. The flyout shows subsequent activity.
 
 ### M5 - Packaging and release provenance
 
@@ -231,8 +231,6 @@ is used to make a Linux parity claim.
 
 - Should a project-wide FerricDrive rebrand migrate legacy executable, D-Bus,
   systemd, and XDG names, or preserve them indefinitely as compatibility APIs?
-- What UI/CLI should `sync` do with no path: full delta, all pending local
-  work, or an explicit error?
 - Which Linux distributions and desktop environments are a release-support
   promise rather than best-effort targets?
 - What trust/signing mechanism should protect release archives?

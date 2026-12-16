@@ -535,3 +535,38 @@ impl PathExt for Path {
         self.extension().and_then(|e| e.to_str())
     }
 }
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+    use graph_client::auth::TokenSet;
+    use std::fs;
+
+    pub(super) fn engine(dir: &Path, uri: &str) -> SyncEngine {
+        let mut config: Config = toml::from_str("client_id = 'test'").unwrap();
+        config.sync_dir = dir.join("mount");
+        fs::create_dir_all(&config.sync_dir).unwrap();
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let db = Database::open(&dir.join("sync.db")).unwrap();
+        let auth = Arc::new(AuthManager::for_tests(
+            TokenSet {
+                access_token: "mock".into(),
+                refresh_token: None,
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+                token_type: "Bearer".into(),
+                scope: String::new(),
+            },
+            dir.join("mock.json"),
+        ));
+        let graph = GraphClient::with_base_url(Arc::clone(&auth), uri.to_string());
+        SyncEngine::new(
+            Arc::new(config),
+            Arc::new(db),
+            Arc::new(graph),
+            auth,
+            Some(cache),
+        )
+        .0
+    }
+}

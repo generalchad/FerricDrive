@@ -65,10 +65,10 @@ enum Command {
     /// Resume sync
     Resume,
 
-    /// Force sync a specific path (or sync dir if omitted)
+    /// Request a background upload of one regular file
     Sync {
-        /// Path to force-sync (relative or absolute)
-        path: Option<String>,
+        /// File to upload (relative or absolute)
+        path: String,
     },
 
     /// List up to 50 stopped uploads with recovery IDs
@@ -375,34 +375,23 @@ async fn cmd_recover_upload(id: i64, destination: String) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_sync(path: Option<String>) -> Result<()> {
+fn sync_target(path: &str) -> Result<String> {
+    let file = std::fs::canonicalize(path).context("cannot resolve upload path")?;
+    anyhow::ensure!(file.is_file(), "sync requires a regular file");
+    file.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("upload path must be UTF-8"))
+}
+
+async fn cmd_sync(path: String) -> Result<()> {
+    let target = sync_target(&path)?;
     let conn = Connection::session().await.context("connect to D-Bus")?;
-    let proxy = make_proxy(&conn).await?;
-
-    let target = match path {
-        Some(p) => absolutize(&p),
-        None => {
-            // Read sync_dir from config file
-            let cfg_path = config_path();
-            let raw = std::fs::read_to_string(&cfg_path)
-                .with_context(|| format!("read config {cfg_path:?}"))?;
-            let val: toml::Value = toml::from_str(&raw).context("parse config")?;
-            match val.get("sync_dir").and_then(|v| v.as_str()) {
-                Some(dir) => dir.to_string(),
-                None => dirs::home_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("/root"))
-                    .join("OneDrive")
-                    .to_string_lossy()
-                    .to_string(),
-            }
-        }
-    };
-
-    proxy
-        .force_sync(target.clone())
+    make_proxy(&conn)
+        .await?
+        .force_sync(target)
         .await
         .context("force_sync D-Bus call")?;
-    println!("Force sync requested for: {target}");
+    println!("Upload requested. Check the flyout for background activity.");
     Ok(())
 }
 
@@ -626,6 +615,21 @@ fn config_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_requires_one_existing_file() {
+        assert_eq!(
+            Cli::try_parse_from(["odctl", "sync"]).unwrap_err().kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(sync_target(".").is_err());
+        assert!(sync_target("Cargo.toml/absent").is_err());
+        let cli = Cli::try_parse_from(["odctl", "sync", "Cargo.toml"]).unwrap();
+        let Command::Sync { path } = cli.command else {
+            panic!("expected sync")
+        };
+        assert!(std::path::Path::new(&sync_target(&path).unwrap()).is_absolute());
+    }
 
     #[test]
     fn recovery_requires_an_id_and_destination() {

@@ -128,37 +128,9 @@ impl SyncEngine {
 mod tests {
     use super::*;
     use crate::db::tests::test_item;
-    use graph_client::auth::TokenSet;
+    use crate::engine::test_support::engine;
     use std::fs;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
-
-    fn engine(dir: &Path, uri: &str) -> SyncEngine {
-        let mut config: Config = toml::from_str("client_id = 'test'").unwrap();
-        config.sync_dir = dir.join("mount");
-        fs::create_dir_all(&config.sync_dir).unwrap();
-        let cache = dir.join("cache");
-        fs::create_dir_all(&cache).unwrap();
-        let db = Database::open(&dir.join("sync.db")).unwrap();
-        let auth = Arc::new(AuthManager::for_tests(
-            TokenSet {
-                access_token: "mock".into(),
-                refresh_token: None,
-                expires_at: Utc::now() + chrono::Duration::hours(1),
-                token_type: "Bearer".into(),
-                scope: String::new(),
-            },
-            dir.join("mock.json"),
-        ));
-        let graph = GraphClient::with_base_url(Arc::clone(&auth), uri.to_string());
-        SyncEngine::new(
-            Arc::new(config),
-            Arc::new(db),
-            Arc::new(graph),
-            auth,
-            Some(cache),
-        )
-        .0
-    }
 
     async fn queue(engine: &SyncEngine) -> PendingUpload {
         let path = engine.config.sync_dir.join("doc");
