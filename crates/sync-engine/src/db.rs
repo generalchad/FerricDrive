@@ -55,11 +55,12 @@ pub struct PendingUpload {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    pub(crate) recovery_dir: PathBuf,
 }
 
 // Each entry upgrades user_version N to N+1. Version zero includes both
 // empty databases and all installations predating explicit versioning.
-const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[Database::migrate_v1];
+const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[Database::migrate_v1, Database::migrate_v2];
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
@@ -71,6 +72,7 @@ impl Database {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         Ok(Database {
             conn: Arc::new(Mutex::new(conn)),
+            recovery_dir: path.with_file_name("recovery"),
         })
     }
 
@@ -196,6 +198,25 @@ impl Database {
             [],
         )?;
 
+        Ok(())
+    }
+
+    fn migrate_v2(conn: &Connection) -> Result<()> {
+        // Independent of items and the active queue. A later save, remote
+        // deletion or folder deselection must not replace a recovery record.
+        conn.execute_batch(
+            "CREATE TABLE failed_uploads (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 item_id TEXT NOT NULL,
+                 parent_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 source_path TEXT NOT NULL,
+                 attempts INTEGER NOT NULL,
+                 reason TEXT NOT NULL,
+                 snapshot TEXT
+             );
+             CREATE INDEX failed_sources ON failed_uploads(item_id) WHERE snapshot IS NULL;",
+        )?;
         Ok(())
     }
 
@@ -821,12 +842,98 @@ impl Database {
     /// reached OneDrive, so they must never be evicted.
     pub async fn queued_upload_ids(&self) -> Result<std::collections::HashSet<String>> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare("SELECT item_id FROM upload_queue")?;
+            let mut stmt = conn.prepare(
+                "SELECT item_id FROM upload_queue
+                 UNION SELECT item_id FROM failed_uploads WHERE snapshot IS NULL",
+            )?;
             let ids = stmt
                 .query_map([], |row| row.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .collect();
+                .collect::<rusqlite::Result<_>>()?;
             Ok(ids)
+        })
+        .await
+    }
+
+    /// Move a specific attempt out of automatic retry. A newer save may
+    /// already have replaced it while the network request was in flight.
+    pub(crate) async fn fail_upload(
+        &self,
+        entry: &PendingUpload,
+        attempts: u32,
+        reason: String,
+        snapshot: Option<String>,
+    ) -> Result<bool> {
+        let entry = entry.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let moved = tx.execute(
+                "INSERT INTO failed_uploads
+                    (item_id, parent_id, name, source_path, attempts, reason, snapshot)
+                 SELECT item_id, parent_id, name, source_path, ?4, ?5, ?6 FROM upload_queue
+                 WHERE item_id = ?1 AND attempts = ?2 AND next_attempt = ?3",
+                params![
+                    entry.item_id,
+                    entry.attempts,
+                    entry.next_attempt.to_rfc3339(),
+                    attempts,
+                    reason,
+                    snapshot
+                ],
+            )?;
+            if moved == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM upload_queue WHERE item_id = ?1",
+                [&entry.item_id],
+            )?;
+            tx.execute(
+                "DELETE FROM upload_sessions WHERE item_id = ?1",
+                [&entry.item_id],
+            )?;
+            tx.execute(
+                "UPDATE items SET sync_state = 'error' WHERE id = ?1",
+                [&entry.item_id],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    pub(crate) async fn failed_uploads(&self, after: i64) -> Result<Vec<(i64, String, String)>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, reason FROM failed_uploads WHERE id > ?1 ORDER BY id LIMIT 50",
+            )?;
+            let rows = stmt
+                .query_map([after], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub(crate) async fn recovery_source(&self, id: i64) -> Result<PathBuf> {
+        let dir = self.recovery_dir.clone();
+        self.with_conn(move |conn| {
+            let (source, snapshot): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT source_path, snapshot FROM failed_uploads WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .context("unknown failed upload")?;
+            match snapshot {
+                Some(name) => {
+                    anyhow::ensure!(
+                        Path::new(&name).file_name() == Some(name.as_ref()),
+                        "invalid snapshot name"
+                    );
+                    Ok(dir.join(name))
+                }
+                None => Ok(PathBuf::from(source)),
+            }
         })
         .await
     }
@@ -1408,6 +1515,32 @@ pub(crate) mod tests {
         let due = db.due_uploads(10).await.unwrap();
         assert_eq!(due.len(), 1, "one file must not occupy two queue slots");
         assert_eq!(due[0].attempts, 4, "attempt count must not reset");
+    }
+
+    #[tokio::test]
+    async fn failure_pages_are_bounded_and_stale_attempts_cannot_stop_new_saves() {
+        let (_dir, db) = open_temp_db();
+        let old = pending("a", 7, Utc::now());
+        db.enqueue_upload(&old).await.unwrap();
+        let current = pending("a", 1, Utc::now());
+        db.enqueue_upload(&current).await.unwrap();
+        assert!(!db
+            .fail_upload(&old, 8, "failure".into(), None)
+            .await
+            .unwrap());
+        assert_eq!(db.pending_upload_count().await.unwrap(), 1);
+        for _ in 0..51 {
+            db.enqueue_upload(&current).await.unwrap();
+            assert!(db
+                .fail_upload(&current, 8, "failure".into(), None)
+                .await
+                .unwrap());
+        }
+        let first = db.failed_uploads(0).await.unwrap();
+        assert_eq!(first.len(), 50);
+        let last = db.failed_uploads(first[49].0).await.unwrap();
+        assert_eq!(last.len(), 1);
+        assert!(last[0].0 > first[49].0);
     }
 
     #[tokio::test]

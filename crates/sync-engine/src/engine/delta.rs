@@ -555,6 +555,10 @@ impl SyncEngine {
             Err(_) => return,
         };
 
+        let Ok(protected) = self.db.queued_upload_ids().await else {
+            warn!("Skipping cache cleanup because upload sources could not be identified");
+            return;
+        };
         let mut removed = 0u64;
         let mut removed_bytes = 0u64;
 
@@ -569,6 +573,9 @@ impl SyncEngine {
                 None => continue,
             };
 
+            if protected.contains(&name) {
+                continue;
+            }
             // Leftover .tmp files are partial downloads, kept so an interrupted
             // transfer can resume. Only remove ones old enough that no attempt
             // is coming back for them.

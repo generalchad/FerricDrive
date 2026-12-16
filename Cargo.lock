@@ -850,7 +850,9 @@ dependencies = [
  "signal-hook",
  "signal-hook-tokio",
  "sync-engine",
+ "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "tray",
@@ -3985,6 +3987,7 @@ dependencies = [
  "toml",
  "tracing",
  "walkdir",
+ "wiremock",
 ]
 
 [[package]]

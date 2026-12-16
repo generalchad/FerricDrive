@@ -16,6 +16,8 @@ trait OneDriveControl {
     async fn get_status(&self) -> zbus::Result<Vec<(String, String)>>;
     async fn get_state_counts(&self) -> zbus::Result<Vec<(String, u32)>>;
     async fn get_attention_items(&self, limit: u32) -> zbus::Result<Vec<(String, String)>>;
+    async fn failed_uploads(&self, after: i64) -> zbus::Result<Vec<(i64, String, String)>>;
+    async fn recover_upload(&self, id: i64, destination: String) -> zbus::Result<()>;
     async fn force_sync(&self, path: String) -> zbus::Result<()>;
     async fn is_paused(&self) -> zbus::Result<bool>;
     async fn pin_item(&self, path: String) -> zbus::Result<()>;
@@ -67,6 +69,20 @@ enum Command {
     Sync {
         /// Path to force-sync (relative or absolute)
         path: Option<String>,
+    },
+
+    /// List up to 50 stopped uploads with recovery IDs
+    FailedUploads {
+        /// Continue after this recovery ID
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+    },
+
+    /// Save a failed upload to a new file outside OneDrive
+    RecoverUpload {
+        /// Recovery ID from failed-uploads
+        id: i64,
+        destination: String,
     },
 
     /// Show current configuration
@@ -122,6 +138,8 @@ async fn main() -> Result<()> {
         Command::Pause => cmd_pause().await,
         Command::Resume => cmd_resume().await,
         Command::Sync { path } => cmd_sync(path).await,
+        Command::FailedUploads { after } => cmd_failed_uploads(after).await,
+        Command::RecoverUpload { id, destination } => cmd_recover_upload(id, destination).await,
         Command::Config => cmd_config(),
         Command::Auth { signout } => cmd_auth(signout).await,
         Command::Pin { paths } => cmd_pin(paths).await,
@@ -317,6 +335,43 @@ async fn cmd_resume() -> Result<()> {
     let proxy = make_proxy(&conn).await?;
     proxy.resume().await.context("resume D-Bus call")?;
     println!("Sync resumed.");
+    Ok(())
+}
+
+async fn cmd_failed_uploads(after: i64) -> Result<()> {
+    let conn = Connection::session().await.context("connect to D-Bus")?;
+    let uploads = make_proxy(&conn)
+        .await?
+        .failed_uploads(after)
+        .await
+        .context("list failed uploads (requires a daemon with upload recovery)")?;
+    if uploads.is_empty() {
+        println!("No failed uploads in this range.");
+    }
+    for (id, name, reason) in &uploads {
+        println!("{id}  {name:?}  {reason}");
+    }
+    if let Some((last, _, _)) = uploads.last() {
+        println!("Save a local copy with `odctl recover-upload ID DESTINATION`.");
+        if uploads.len() == 50 {
+            println!("Continue with `odctl failed-uploads --after {last}`.");
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_recover_upload(id: i64, destination: String) -> Result<()> {
+    let target = std::path::absolute(destination)?;
+    let conn = Connection::session().await.context("connect to D-Bus")?;
+    make_proxy(&conn)
+        .await?
+        .recover_upload(
+            id,
+            target.to_str().context("invalid destination")?.to_owned(),
+        )
+        .await
+        .context("recover failed upload")?;
+    println!("Saved a local copy. The recovery record remains available.");
     Ok(())
 }
 
@@ -570,7 +625,22 @@ fn config_path() -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::format_bytes;
+    use super::*;
+
+    #[test]
+    fn recovery_requires_an_id_and_destination() {
+        assert!(Cli::try_parse_from(["odctl", "recover-upload", "12"]).is_err());
+        assert!(
+            matches!(Cli::try_parse_from(["odctl", "recover-upload", "12", "copy"]).unwrap().command,
+            Command::RecoverUpload { id: 12, destination } if destination == "copy")
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["odctl", "failed-uploads", "--after", "50"])
+                .unwrap()
+                .command,
+            Command::FailedUploads { after: 50 }
+        ));
+    }
 
     #[test]
     fn format_bytes_units() {

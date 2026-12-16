@@ -72,8 +72,13 @@ impl SyncEngine {
         // Protected sets, loaded once: pinned files are the user saying "keep
         // this", and a queued upload's cache file holds an edit that exists
         // nowhere else yet.
-        let pinned = self.db.pinned_ids().await.unwrap_or_default();
-        let queued = self.db.queued_upload_ids().await.unwrap_or_default();
+        let (Ok(pinned), Ok(queued)) = (
+            self.db.pinned_ids().await,
+            self.db.queued_upload_ids().await,
+        ) else {
+            warn!("Skipping cache eviction because protected files could not be identified");
+            return 0;
+        };
 
         let (mut candidates, mut total) = (Vec::new(), 0u64);
         let now = std::time::SystemTime::now();

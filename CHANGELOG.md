@@ -6,6 +6,11 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `odctl failed-uploads` lists stopped uploads. `odctl recover-upload`
+  saves a local copy without overwriting an existing file or contacting OneDrive.
+
 ### Changed
 
 - Sync database upgrades now roll back on failure. FerricDrive refuses to

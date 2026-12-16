@@ -207,12 +207,19 @@ failure is a conflict, not permission to overwrite. Conflict paths preserve a
 local copy where the active flow can do so and expose conflict state in the
 database, UI, and D-Bus.
 
-Failed uploads enter the SQLite retry queue. The daemon drains up to eight due
-entries at a time every 15 seconds with exponential delays. After eight
-attempts, it marks the item as error, emits `UploadFailed`, and stops automatic
-retry. A missing source file is also removed from the queue because there is no
-content left to upload. Queue insertion failures are logged as a possible data
-loss; they must not be reported as success.
+Failed FUSE uploads enter the SQLite retry queue. The daemon drains up to
+eight due entries every 15 seconds with exponential delays. After eight
+attempts, or sooner for an unavailable source or a conflict during retry,
+it tries to save a private snapshot in `recovery/` beside the database.
+A single transaction moves the record into failure history, clears its
+session and marks the item as an error. Only then does it emit `UploadFailed`.
+A failed transaction leaves the queue intact. If the snapshot fails, cache
+cleanup and unpin protect the original source while it exists.
+
+The additive D-Bus methods `FailedUploads` and `RecoverUpload` list stopped
+uploads in pages of 50 and export a copy to a new file outside the sync
+directory. Export waits for the copy to finish and leaves history intact.
+Neither command contacts Graph. Older clients can still control sync.
 
 Small uploads use a normal Graph upload. Large uploads remember the Graph
 upload-session URL and resume from the returned offset if the session remains
@@ -280,8 +287,8 @@ redesigned.
 
 - First-run Azure application setup and installer behavior remain dependent on
   external CLI/portal availability and user permissions.
-- The upload retry queue is finite by design; terminal failures need user
-  intervention and recovery tooling.
+- Recovery snapshots retain unsent data outside the cache budget. There is
+  no automatic expiry. Missing source bytes cannot be reconstructed.
 - Cache limits can be exceeded by protected/recent content.
 - FUSE operations surface whole-file hydration/download failure; no partial
   content is presented.

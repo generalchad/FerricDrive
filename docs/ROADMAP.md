@@ -83,8 +83,8 @@ stress and live-account validation rather than a major missing subsystem.
 
 QuickXorHash, resumable downloads/uploads, durable upload sessions and retry
 entries, ETag update preconditions, conflict copies, and bounded retry are
-implemented. The main risk is preserving a clear recovery path when automatic
-retry stops.
+implemented. Stopped uploads have durable records and local export via
+`odctl`. Live-account conflict and offline acceptance remain open.
 
 ### M4 - Desktop and CLI controls
 
@@ -103,7 +103,7 @@ artifact smoke tests remain.
 SQLite schema versioning, legacy migration fixtures, rollback tests and a
 newer-version guard are in place. Remaining work includes
 
-- recovery commands for terminal upload, conflict, and stale mount states;
+- recovery commands for conflict and stale mount states;
 - bounded, restart-safe pending-edit indexing;
 - large-drive and offline/reconnect stress coverage;
 - documented database and token recovery procedures.
@@ -213,19 +213,18 @@ is used to make a Linux parity claim.
 
 ## 6. Recommended execution order
 
-1. Complete durable terminal-upload recovery (S2).
-2. Exercise conflict recovery, shutdown, restart, and stale-mount behavior
+1. Exercise conflict recovery, shutdown, restart, and stale-mount behavior
    end to end (S4/S5/P2).
-3. Correct installer provenance and release version/artifact behavior
+2. Correct installer provenance and release version/artifact behavior
    (R1-R4).
-4. Build the OneDrive parity matrix and finish sustained real-account
+3. Build the OneDrive parity matrix and finish sustained real-account
    acceptance (A1/O).
-5. Migrate provider/account persistence and extract the provider contract
+4. Migrate provider/account persistence and extract the provider contract
    behavior-preservingly (A2/A3).
-6. Reach the evidence-based Linux OneDrive 1.0 gate.
-7. Add and dogfood one second provider on Linux (A4).
-8. Extract the platform filesystem boundary and add Windows OneDrive (A5/A6).
-9. Add further providers only after the existing provider/platform combinations
+5. Reach the evidence-based Linux OneDrive 1.0 gate.
+6. Add and dogfood one second provider on Linux (A4).
+7. Extract the platform filesystem boundary and add Windows OneDrive (A5/A6).
+8. Add further providers only after the existing provider/platform combinations
    pass the same recovery and Files On-Demand acceptance suite.
 
 ## 7. Open questions
@@ -234,8 +233,6 @@ is used to make a Linux parity claim.
   systemd, and XDG names, or preserve them indefinitely as compatibility APIs?
 - What UI/CLI should `sync` do with no path: full delta, all pending local
   work, or an explicit error?
-- Should retry exhaustion keep a durable queue entry marked terminal for
-  recovery rather than dequeueing it?
 - Which Linux distributions and desktop environments are a release-support
   promise rather than best-effort targets?
 - What trust/signing mechanism should protect release archives?

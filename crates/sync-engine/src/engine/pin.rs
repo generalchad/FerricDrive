@@ -165,7 +165,11 @@ impl SyncEngine {
             }
         };
 
+        let protected = self.db.queued_upload_ids().await?;
         for db_item in to_free {
+            if protected.contains(&db_item.id) {
+                continue;
+            }
             // Remove cached file to free disk space.
             let cache_path = cache_dir.join(&db_item.id);
             if cache_path.exists() {

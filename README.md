@@ -226,6 +226,22 @@ use `odctl status` or the flyout to observe completion. `odctl sync` is
 currently file-oriented. Calling it without a path is not a reliable full-drive
 delta refresh and is tracked for redesign.
 
+### Recover a stopped upload
+
+With the updated daemon running, use `odctl failed-uploads` to find the
+recovery ID and reason. Choose a new filename outside OneDrive. For example,
+to save recovery ID 12, run
+
+```bash
+odctl recover-upload 12 ~/recovered-report.docx
+```
+
+Compare the copy with the cloud version before deciding what to keep. Export
+does not upload anything or remove the record. Recovery snapshots stay in
+`recovery/` beside the database and consume disk space until removed. If
+a snapshot was unavailable, export uses the current local source, which may
+have changed. A missing source cannot be recovered by this command.
+
 ## Dolphin integration
 
 `extensions/dolphin/` includes a KDE service menu and an optional

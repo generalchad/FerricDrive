@@ -94,18 +94,20 @@ impl SyncEngine {
         info!("Retrying {} queued upload(s)", due.len());
 
         for entry in due {
-            // The cache file is the content. If it is gone there is nothing
-            // left to upload, and keeping the entry would retry forever.
-            if !entry.source_path.exists() {
-                warn!(
-                    "Dropping queued upload for {}: {:?} no longer exists",
-                    entry.name, entry.source_path
-                );
-                let _ = self.db.dequeue_upload(&entry.item_id).await;
+            let _guard = self.item_lock(&entry.item_id).lock_owned().await;
+            if !tokio::fs::symlink_metadata(&entry.source_path)
+                .await
+                .is_ok_and(|m| m.is_file())
+            {
+                self.stop_upload(
+                    &entry,
+                    entry.attempts,
+                    "Local upload source unavailable".into(),
+                )
+                .await;
                 continue;
             }
 
-            let _guard = self.item_lock(&entry.item_id).lock_owned().await;
             match self.upload_resumable(&entry).await {
                 Ok(updated) => {
                     if let Err(e) = self.db.dequeue_upload(&entry.item_id).await {
@@ -115,22 +117,19 @@ impl SyncEngine {
                     info!("Queued upload of {} succeeded", entry.name);
                 }
                 Err(e) => {
-                    let attempts = entry.attempts + 1;
-                    if attempts >= MAX_ATTEMPTS {
-                        error!(
-                            "Giving up on uploading {} after {attempts} attempts: {e}",
-                            entry.name
-                        );
-                        let _ = self.db.dequeue_upload(&entry.item_id).await;
-                        let _ = self.db.clear_upload_session(&entry.item_id).await;
-                        let _ = self
-                            .db
-                            .set_sync_state(&entry.item_id, &SyncState::Error(e.to_string()))
-                            .await;
-                        let _ = self.event_tx.send(SyncEvent::UploadFailed {
-                            name: entry.name.clone(),
-                            error: e.to_string(),
-                        });
+                    let attempts = entry.attempts.saturating_add(1);
+                    // Graph errors can contain response bodies and session URLs.
+                    let reason = match &e {
+                        GraphError::Conflict => "File changed on OneDrive".into(),
+                        GraphError::Api { status, .. } => format!("Upload failed (HTTP {status})"),
+                        GraphError::Auth(_) | GraphError::TokenRefresh(_) => {
+                            "Authentication failed".into()
+                        }
+                        GraphError::Io(_) => "Local file access failed".into(),
+                        _ => "Upload unsuccessful".into(),
+                    };
+                    if attempts >= MAX_ATTEMPTS || matches!(e, GraphError::Conflict) {
+                        self.stop_upload(&entry, attempts, reason).await;
                     } else {
                         self.queue_upload_retry(
                             &entry.item_id,
@@ -138,7 +137,7 @@ impl SyncEngine {
                             &entry.name,
                             &entry.source_path,
                             attempts,
-                            &e.to_string(),
+                            &reason,
                         )
                         .await;
                     }

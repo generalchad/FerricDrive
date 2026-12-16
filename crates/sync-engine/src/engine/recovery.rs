@@ -1,0 +1,283 @@
+//! Recovery never sends a request to Graph. Failed uploads can outlive both
+//! the mount entry and a later edit of the same file.
+use super::*;
+use crate::db::PendingUpload;
+use anyhow::{ensure, Context, Result};
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use tempfile::NamedTempFile;
+
+fn private_copy(source: &Path, dir: &Path) -> Result<NamedTempFile> {
+    let mut input = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)
+        .context("cannot open the local upload source")?;
+    let before = input.metadata()?;
+    ensure!(before.is_file(), "upload source is not a regular file");
+    let mut copy = NamedTempFile::new_in(dir).context("cannot create recovery copy")?;
+    let bytes = std::io::copy(&mut input, &mut copy)?;
+    let after = input.metadata()?;
+    ensure!(
+        bytes == before.len() && after.len() == bytes && before.modified()? == after.modified()?,
+        "upload source changed during recovery"
+    );
+    copy.as_file().sync_all()?;
+    Ok(copy)
+}
+
+fn snapshot(source: &Path, dir: &Path) -> Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let copy = private_copy(source, dir)?;
+    let name = copy
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid recovery filename")?
+        .to_owned();
+    // Persist before committing the reference. A crash can leave an extra
+    // copy, but cannot remove the only copy after committing the transaction.
+    File::open(dir)?.sync_all()?;
+    copy.keep().map_err(|e| e.error)?;
+    Ok(name)
+}
+
+impl SyncEngine {
+    pub(super) async fn stop_upload(
+        &self,
+        entry: &PendingUpload,
+        attempts: u32,
+        mut reason: String,
+    ) {
+        let dir = self.db.recovery_dir.clone();
+        let source = entry.source_path.clone();
+        let saved = match tokio::task::spawn_blocking(move || snapshot(&source, &dir)).await {
+            Ok(Ok(name)) => Some(name),
+            _ => {
+                reason.push_str(" (snapshot unavailable, check local source)");
+                None
+            }
+        };
+        match self
+            .db
+            .fail_upload(entry, attempts, reason.clone(), saved.clone())
+            .await
+        {
+            Ok(true) => {
+                let _ = self.event_tx.send(SyncEvent::UploadFailed {
+                    name: entry.name.clone(),
+                    error: reason,
+                });
+            }
+            Ok(false) => {
+                if let Some(name) = saved {
+                    let _ = tokio::fs::remove_file(self.db.recovery_dir.join(name)).await;
+                }
+                debug!("A newer edit superseded this upload");
+            }
+            Err(e) => error!("Could not record failed upload, leaving it queued: {e}"),
+        }
+    }
+
+    /// One page of (recovery ID, original filename, safe failure description).
+    pub async fn failed_uploads(&self, after: i64) -> Result<Vec<(i64, String, String)>> {
+        self.db.failed_uploads(after).await
+    }
+
+    /// Export to a new local file, leaving the saved copy and record intact.
+    pub async fn recover_upload(&self, id: i64, destination: PathBuf) -> Result<()> {
+        let source = self.db.recovery_source(id).await?;
+        let sync_dir = self.config.sync_dir.clone();
+        let recovery_dir = self.db.recovery_dir.clone();
+        let cache_dir = self.cache_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            ensure!(destination.is_absolute(), "use an absolute destination");
+            let name = destination
+                .file_name()
+                .context("missing destination filename")?;
+            let parent = destination
+                .parent()
+                .context("missing destination directory")?
+                .canonicalize()
+                .context("cannot resolve destination directory")?;
+            for dir in [Some(sync_dir), Some(recovery_dir), cache_dir]
+                .into_iter()
+                .flatten()
+            {
+                let root = match dir.canonicalize() {
+                    Ok(root) => root,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => dir,
+                    Err(_) => anyhow::bail!("cannot verify destination"),
+                };
+                ensure!(
+                    !parent.starts_with(root),
+                    "choose a destination outside sync and application storage"
+                );
+            }
+            private_copy(&source, &parent)?
+                .persist_noclobber(parent.join(name))
+                .map_err(|e| e.error)
+                .context("cannot save recovery copy, choose a new filename")?;
+            Ok(())
+        })
+        .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::tests::test_item;
+    use graph_client::auth::TokenSet;
+    use std::fs;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    fn engine(dir: &Path, uri: &str) -> SyncEngine {
+        let mut config: Config = toml::from_str("client_id = 'test'").unwrap();
+        config.sync_dir = dir.join("mount");
+        fs::create_dir_all(&config.sync_dir).unwrap();
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let db = Database::open(&dir.join("sync.db")).unwrap();
+        let auth = Arc::new(AuthManager::for_tests(
+            TokenSet {
+                access_token: "mock".into(),
+                refresh_token: None,
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+                token_type: "Bearer".into(),
+                scope: String::new(),
+            },
+            dir.join("mock.json"),
+        ));
+        let graph = GraphClient::with_base_url(Arc::clone(&auth), uri.to_string());
+        SyncEngine::new(
+            Arc::new(config),
+            Arc::new(db),
+            Arc::new(graph),
+            auth,
+            Some(cache),
+        )
+        .0
+    }
+
+    async fn queue(engine: &SyncEngine) -> PendingUpload {
+        let path = engine.config.sync_dir.join("doc");
+        let mut item = test_item("item", path.to_str().unwrap());
+        item.parent_id = Some("parent".into());
+        engine.db.upsert_item(&item).await.unwrap();
+        let entry = PendingUpload {
+            item_id: item.id,
+            parent_id: "parent".into(),
+            name: item.name,
+            source_path: engine.cache_dir.as_ref().unwrap().join("item"),
+            attempts: 7,
+            next_attempt: Utc::now() - chrono::Duration::seconds(1),
+            last_error: None,
+        };
+        engine.db.enqueue_upload(&entry).await.unwrap();
+        entry
+    }
+
+    #[tokio::test]
+    async fn exhausted_upload_survives_restart_and_later_edits_without_retrying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("mock response"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let first = engine(root, &server.uri());
+        let entry = queue(&first).await;
+        fs::write(&entry.source_path, b"unsent").unwrap();
+        first.db.save_upload_session("item", "mock").await.unwrap();
+        let mut events = first.subscribe();
+        first.drain_upload_queue().await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SyncEvent::UploadFailed { .. })
+        ));
+        drop(first);
+
+        let restarted = engine(root, &server.uri());
+        restarted.drain_upload_queue().await;
+        assert_eq!(restarted.pending_uploads().await, 0);
+        assert!(restarted
+            .db
+            .get_upload_session("item")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            restarted
+                .db
+                .get_item_by_id("item")
+                .await
+                .unwrap()
+                .unwrap()
+                .sync_state,
+            SyncState::Error(_)
+        ));
+        let failures = restarted.failed_uploads(0).await.unwrap();
+        assert_eq!(failures.len(), 1);
+        let (id, _, reason) = &failures[0];
+        assert!(reason.contains("403") && !reason.contains("mock response"));
+        fs::write(&entry.source_path, b"later").unwrap();
+        restarted.db.delete_item("item").await.unwrap();
+        restarted.cleanup_cache().await;
+        let copy = root.join("copy");
+        restarted.recover_upload(*id, copy.clone()).await.unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"unsent");
+        assert!(restarted.recover_upload(*id, copy).await.is_err());
+        assert!(restarted
+            .recover_upload(*id, root.join("mount/copy"))
+            .await
+            .is_err());
+        assert!(restarted
+            .recover_upload(999, root.join("unknown"))
+            .await
+            .is_err());
+        assert_eq!(restarted.failed_uploads(0).await.unwrap(), failures);
+    }
+
+    #[tokio::test]
+    async fn unavailable_snapshot_protects_cache_through_unpin_and_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let engine = engine(root, "unused");
+        let entry = queue(&engine).await;
+        fs::write(&entry.source_path, b"unsent").unwrap();
+        fs::write(root.join("recovery"), b"blocked").unwrap();
+        engine.stop_upload(&entry, 8, "stopped".into()).await;
+        engine.unpin_item(&root.join("mount/doc")).await.unwrap();
+        engine.db.delete_item("item").await.unwrap();
+        engine.cleanup_cache().await;
+        assert_eq!(engine.free_up_space().await, 0);
+        let records = engine.failed_uploads(0).await.unwrap();
+        assert!(records[0].2.contains("snapshot unavailable"));
+        engine
+            .recover_upload(records[0].0, root.join("copy"))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(root.join("copy")).unwrap(), b"unsent");
+    }
+
+    #[tokio::test]
+    async fn missing_source_stops_once_and_cannot_report_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = engine(tmp.path(), "unused");
+        queue(&engine).await;
+        engine.drain_upload_queue().await;
+        engine.drain_upload_queue().await;
+        let records = engine.failed_uploads(0).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(engine.pending_uploads().await, 0);
+        let copy = tmp.path().join("copy");
+        assert!(engine
+            .recover_upload(records[0].0, copy.clone())
+            .await
+            .is_err());
+        assert!(!copy.exists());
+    }
+}

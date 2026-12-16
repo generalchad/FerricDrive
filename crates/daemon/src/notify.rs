@@ -109,8 +109,7 @@ pub fn spawn(conn: Connection, mut rx: tokio::sync::broadcast::Receiver<sync_eng
                         &conn,
                         "OneDrive could not upload a file",
                         &format!(
-                            "{name} could not be uploaded after several attempts. \
-                             Your local copy is unchanged.\n{error}"
+                            "{name} could not be uploaded. {error}\nRun odctl failed-uploads for recovery."
                         ),
                         Urgency::Critical,
                     )

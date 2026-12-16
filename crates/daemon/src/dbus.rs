@@ -72,6 +72,20 @@ impl OneDriveInterface {
             .collect())
     }
 
+    async fn failed_uploads(&self, after: i64) -> zbus::fdo::Result<Vec<(i64, String, String)>> {
+        self.engine
+            .failed_uploads(after)
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("Cannot read failed uploads".into()))
+    }
+
+    async fn recover_upload(&self, id: i64, destination: String) -> zbus::fdo::Result<()> {
+        self.engine
+            .recover_upload(id, destination.into())
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
     async fn force_sync(&self, path: String) -> zbus::fdo::Result<()> {
         info!("D-Bus: ForceSync {path}");
         let engine = Arc::clone(&self.engine);
@@ -255,4 +269,66 @@ pub async fn export_dbus(
     }
 
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sync_engine::{Config, Database, PendingUpload};
+
+    fn interface(root: &std::path::Path) -> (OneDriveInterface, Arc<Database>) {
+        let mut config: Config = toml::from_str("client_id = 'test'").unwrap();
+        config.sync_dir = root.join("sync");
+        std::fs::create_dir(&config.sync_dir).unwrap();
+        let db = Arc::new(Database::open(&root.join("sync.db")).unwrap());
+        let auth =
+            Arc::new(graph_client::AuthManager::new("test".into(), "common".into()).unwrap());
+        let graph = Arc::new(GraphClient::new(Arc::clone(&auth)));
+        let (engine, _) = SyncEngine::new(
+            Arc::new(config),
+            Arc::clone(&db),
+            Arc::clone(&graph),
+            auth,
+            Some(root.join("cache")),
+        );
+        (
+            OneDriveInterface {
+                engine: Arc::new(engine),
+                recent: Default::default(),
+                needs_auth: Default::default(),
+                progress: Default::default(),
+                quota: crate::quota::QuotaCache::new(graph),
+                pending_uploads: None,
+            },
+            db,
+        )
+    }
+
+    #[tokio::test]
+    async fn failed_upload_is_listed_and_missing_source_returns_a_bus_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, db) = interface(dir.path());
+        assert!(api.failed_uploads(0).await.unwrap().is_empty());
+        db.enqueue_upload(&PendingUpload {
+            item_id: "item".into(),
+            parent_id: "root".into(),
+            name: "doc".into(),
+            source_path: dir.path().join("missing"),
+            attempts: 2,
+            next_attempt: chrono::Utc::now(),
+            last_error: None,
+        })
+        .await
+        .unwrap();
+        api.engine.drain_upload_queue().await;
+        let rows = api.failed_uploads(0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "doc");
+        assert!(api.failed_uploads(rows[0].0).await.unwrap().is_empty());
+        assert!(matches!(
+            api.recover_upload(rows[0].0, dir.path().join("copy").to_str().unwrap().into())
+                .await,
+            Err(zbus::fdo::Error::Failed(_))
+        ));
+    }
 }

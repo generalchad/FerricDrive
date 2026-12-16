@@ -107,13 +107,6 @@ delta or complete queue drain.
 **Done when:** the command has one documented outcome, rejects directories if
 file-only, and reports asynchronous completion without claiming success early.
 
-### S2. Keep terminal upload failures recoverable
-
-After eight attempts a queue entry is removed and only error state remains.
-
-**Done when:** the retained item has a durable reason/source reference and a
-supported retry or recovery command without keeping stale queue workers alive.
-
 ### S4. Exercise conflict recovery end to end
 
 **Done when:** local edit plus remote edit is tested through FUSE, a preserved

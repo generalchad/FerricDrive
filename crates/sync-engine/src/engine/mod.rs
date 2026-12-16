@@ -29,6 +29,7 @@ mod cache;
 mod delta;
 mod local;
 mod pin;
+mod recovery;
 mod uploads;
 pub use uploads::retry_delay;
 
