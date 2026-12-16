@@ -123,6 +123,12 @@ links, selective-sync exclusions, upload retries and sessions, local POSIX
 modes, and local-only symlinks. A process should never edit the database
 directly while the daemon is running.
 
+On open, SQLite’s `user_version` selects ordered migrations. Empty and
+unversioned databases start at zero. Schema changes and version updates
+commit together. On failure, keep the database, WAL and cache intact, correct
+the reported problem and restart to retry. If the database is newer than the
+binary, use a compatible build. Never reset the version to force a downgrade.
+
 `SyncState` is the cross-layer state vocabulary: synced, syncing, error,
 local-only, cloud-only, conflict, pinned, and partial. The FUSE xattr maps
 these states to Dolphin overlay values. The stored string values are a
@@ -281,8 +287,6 @@ redesigned.
   content is presented.
 - Release binaries are not signed, and `install.sh` still names the legacy
   upstream repository.
-- A release path, database schema version, and cross-version migration policy
-  are not yet as explicit as the current behavior deserves.
 - Desktop integration varies by distribution and StatusNotifier implementation.
 - Real-account, long-running, offline/reconnect, and large-drive validation is
   still an ongoing acceptance activity.

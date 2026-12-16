@@ -6,6 +6,11 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Sync database upgrades now roll back on failure. FerricDrive refuses to
+  open a newer schema and asks for a compatible build.
+
 ### Documentation
 
 - Added an engineering, architecture, planning, task, and tooling documentation

@@ -57,26 +57,44 @@ pub struct Database {
     conn: Arc<Mutex<Connection>>,
 }
 
+// Each entry upgrades user_version N to N+1. Version zero includes both
+// empty databases and all installations predating explicit versioning.
+const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[Database::migrate_v1];
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path).with_context(|| format!("open database {path:?}"))?;
-        let db = Database {
+        let mut conn = Connection::open(path).context("open sync database")?;
+        Self::migrate(&mut conn)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        Ok(Database {
             conn: Arc::new(Mutex::new(conn)),
-        };
-        db.migrate()?;
-        Ok(db)
+        })
     }
 
-    fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA foreign_keys=ON;
+    fn migrate(conn: &mut Connection) -> Result<()> {
+        // A second opener must see the version committed by the first one.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        anyhow::ensure!(
+            (0..=MIGRATIONS.len() as i32).contains(&version),
+            "unsupported sync database version {version} (maximum {}), use a compatible FerricDrive build",
+            MIGRATIONS.len()
+        );
+        for (index, migrate) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+            let next = index + 1;
+            migrate(&tx).with_context(|| format!("upgrade sync database to version {next}"))?;
+            tx.pragma_update(None, "user_version", next as i32)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 
-             CREATE TABLE IF NOT EXISTS items (
+    fn migrate_v1(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS items (
                  id              TEXT PRIMARY KEY,
                  local_path      TEXT NOT NULL UNIQUE,
                  name            TEXT NOT NULL,
@@ -149,18 +167,21 @@ impl Database {
         )
         .context("database migration")?;
 
-        // Add `pinned` column to existing databases that pre-date this migration.
-        // Ignore error — it just means the column already exists.
-        let _ = conn.execute(
-            "ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        let has_pinned: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'pinned')",
             [],
-        );
-
-        // Partial index on pinned — created after ALTER TABLE so the column is guaranteed to exist.
-        let _ = conn.execute(
+            |row| row.get(0),
+        )?;
+        if !has_pinned {
+            conn.execute(
+                "ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_items_pinned ON items(pinned) WHERE pinned = 1",
             [],
-        );
+        )?;
 
         // Covering index for the folder-aggregate probes behind every folder's
         // sync-state emblem. idx_items_local_path alone gets the prefix range
@@ -169,11 +190,11 @@ impl Database {
         // the probes index-only (EXPLAIN QUERY PLAN reports COVERING INDEX),
         // which matters because a folder whose descendants are all cloud-only
         // has to walk the whole subtree before it can answer "no".
-        let _ = conn.execute(
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_items_subtree_state
                  ON items(local_path, is_folder, sync_state, pinned)",
             [],
-        );
+        )?;
 
         Ok(())
     }
@@ -1221,6 +1242,104 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("test.db")).unwrap();
         (dir, db)
+    }
+
+    fn schema_version(conn: &Connection) -> i32 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn migrates_pre_pin_database_and_reopens_without_losing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE items (
+                id TEXT PRIMARY KEY, local_path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+                parent_id TEXT, etag TEXT, ctag TEXT, size INTEGER DEFAULT 0,
+                modified_at TEXT, created_at TEXT, sha1_hash TEXT, quick_xor_hash TEXT,
+                is_folder INTEGER DEFAULT 0, is_placeholder INTEGER DEFAULT 0,
+                sync_state TEXT DEFAULT 'synced'
+             );
+             INSERT INTO items (id,local_path,name) VALUES ('a','/sync/a','a');",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let db = Database::open(&path).unwrap();
+        assert!(!db.get_item_by_id("a").await.unwrap().unwrap().pinned);
+        db.set_pinned("a", true).await.unwrap();
+        db.set_delta_link("root", "cursor").await.unwrap();
+        db.enqueue_upload(&pending("a", 2, Utc::now()))
+            .await
+            .unwrap();
+        drop(db);
+
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(
+            schema_version(&reopened.conn.lock()),
+            MIGRATIONS.len() as i32
+        );
+        assert!(reopened.get_item_by_id("a").await.unwrap().unwrap().pinned);
+        assert_eq!(
+            reopened.get_delta_link("root").await.unwrap().as_deref(),
+            Some("cursor")
+        );
+        assert_eq!(reopened.due_uploads(1).await.unwrap()[0].attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn upgrades_unversioned_database_with_existing_pins_and_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        let legacy = Connection::open(&path).unwrap();
+        Database::migrate_v1(&legacy).unwrap();
+        legacy
+            .execute_batch(
+                "INSERT INTO items (id,local_path,name,pinned) VALUES ('a','/sync/a','a',1);
+             INSERT INTO upload_queue (item_id,parent_id,name,source_path,attempts,next_attempt)
+                VALUES ('a','parent','a','/cache/a',7,'2020-01-01T00:00:00+00:00');",
+            )
+            .unwrap();
+        drop(legacy);
+        let db = Database::open(&path).unwrap();
+        assert!(db.get_item_by_id("a").await.unwrap().unwrap().pinned);
+        assert_eq!(db.due_uploads(1).await.unwrap()[0].attempts, 7);
+        assert_eq!(schema_version(&db.conn.lock()), MIGRATIONS.len() as i32);
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_schema_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        let legacy = Connection::open(&path).unwrap();
+        // Force a late index creation failure.
+        legacy
+            .execute_batch("CREATE TABLE idx_items_subtree_state (id TEXT);")
+            .unwrap();
+        drop(legacy);
+        assert!(Database::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(schema_version(&conn), 0);
+        assert!(!conn.table_exists(None, "items").unwrap());
+        assert!(conn.table_exists(None, "idx_items_subtree_state").unwrap());
+    }
+
+    #[test]
+    fn rejects_newer_database_without_modifying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        let future = Connection::open(&path).unwrap();
+        future
+            .execute_batch("PRAGMA user_version = 999; CREATE TABLE future (id TEXT);")
+            .unwrap();
+        drop(future);
+        let before = std::fs::read(&path).unwrap();
+        let error = Database::open(&path).err().unwrap();
+        assert!(error.to_string().contains("999"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[tokio::test]

@@ -114,11 +114,6 @@ After eight attempts a queue entry is removed and only error state remains.
 **Done when:** the retained item has a durable reason/source reference and a
 supported retry or recovery command without keeping stale queue workers alive.
 
-### S3. Add schema version and migration tests
-
-**Done when:** `Database::open` records a schema version, runs explicit
-migrations, and tests old/new database fixtures without touching real data.
-
 ### S4. Exercise conflict recovery end to end
 
 **Done when:** local edit plus remote edit is tested through FUSE, a preserved

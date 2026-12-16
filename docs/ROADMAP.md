@@ -57,7 +57,7 @@ for OneDrive on Linux.
 | M3 - Safe transfer recovery | implemented; conflict/retry edge acceptance ongoing |
 | M4 - Desktop and CLI controls | implemented |
 | M5 - Packaging and release provenance | partial |
-| M6 - Long-running reliability and recovery | planned |
+| M6 - Long-running reliability and recovery | in progress |
 | M7 - Broad platform/install support | planned |
 | M8 - Provider-independent sync core | planned |
 | M9 - Additional providers on Linux | planned |
@@ -100,9 +100,9 @@ artifact smoke tests remain.
 
 ### M6 - Long-running reliability and recovery
 
-Planned:
+SQLite schema versioning, legacy migration fixtures, rollback tests and a
+newer-version guard are in place. Remaining work includes
 
-- explicit schema versioning and migration tests;
 - recovery commands for terminal upload, conflict, and stale mount states;
 - bounded, restart-safe pending-edit indexing;
 - large-drive and offline/reconnect stress coverage;
@@ -213,8 +213,7 @@ is used to make a Linux parity claim.
 
 ## 6. Recommended execution order
 
-1. Complete durable terminal-upload recovery and schema version/migration
-   fixtures (S2/S3).
+1. Complete durable terminal-upload recovery (S2).
 2. Exercise conflict recovery, shutdown, restart, and stale-mount behavior
    end to end (S4/S5/P2).
 3. Correct installer provenance and release version/artifact behavior
