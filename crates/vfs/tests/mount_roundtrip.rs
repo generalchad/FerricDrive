@@ -37,11 +37,12 @@ const NEW_CONTENT: &[u8] = b"scaffolded by npm init\n";
 
 /// FUSE needs `/dev/fuse` and `fusermount3`. Both are absent in some build
 /// containers, where the honest outcome is "not run", not "passed".
-fn fuse_available() -> bool {
-    Path::new("/dev/fuse").exists()
-        && std::process::Command::new("fusermount3")
+async fn fuse_available() -> bool {
+    tokio::fs::try_exists("/dev/fuse").await.unwrap_or(false)
+        && tokio::process::Command::new("fusermount3")
             .arg("--version")
             .output()
+            .await
             .is_ok()
 }
 
@@ -200,7 +201,7 @@ async fn await_request(server: &MockServer, verb: &str, within: Duration) -> boo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edit_through_the_mount_reaches_onedrive() {
-    if !fuse_available() {
+    if !fuse_available().await {
         skip("no /dev/fuse or fusermount3 available");
         return;
     }
@@ -360,7 +361,7 @@ async fn edit_through_the_mount_reaches_onedrive() {
 ///     could stop sync recording anything at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_created_through_the_mount_is_readable_and_adopts_its_real_id() {
-    if !fuse_available() {
+    if !fuse_available().await {
         skip("no /dev/fuse or fusermount3 available");
         return;
     }
@@ -536,7 +537,7 @@ async fn a_file_created_through_the_mount_is_readable_and_adopts_its_real_id() {
 /// into existence when the upload finishes. Removing it belongs to the upload.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_a_file_while_its_upload_is_in_flight_makes_the_delete_win() {
-    if !fuse_available() {
+    if !fuse_available().await {
         skip("no /dev/fuse or fusermount3 available");
         return;
     }
@@ -691,7 +692,7 @@ async fn deleting_a_file_while_its_upload_is_in_flight_makes_the_delete_win() {
 /// the temp file appeared, which reads exactly like data loss.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_atomic_save_leaves_the_file_under_its_real_name() {
-    if !fuse_available() {
+    if !fuse_available().await {
         skip("no /dev/fuse or fusermount3 available");
         return;
     }
@@ -874,7 +875,7 @@ async fn an_atomic_save_leaves_the_file_under_its_real_name() {
 /// there is nothing to recover from, and no request is spent either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_deleted_inside_the_quiet_period_never_uploads() {
-    if !fuse_available() {
+    if !fuse_available().await {
         skip("no /dev/fuse or fusermount3 available");
         return;
     }
@@ -978,7 +979,7 @@ async fn a_file_deleted_inside_the_quiet_period_never_uploads() {
 /// the mode has to move with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chmod_survives_the_upload_that_adopts_a_real_id() {
-    if !fuse_available() {
+    if !fuse_available().await {
         skip("no /dev/fuse or fusermount3 available");
         return;
     }
@@ -1105,7 +1106,7 @@ async fn chmod_survives_the_upload_that_adopts_a_real_id() {
 /// file, so the wrong size becomes what `stat` reports from then on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_short_download_is_refused_rather_than_served_truncated() {
-    if !fuse_available() {
+    if !fuse_available().await {
         skip("no /dev/fuse or fusermount3 available");
         return;
     }
@@ -1327,7 +1328,7 @@ async fn shutdown_recovers_closed_edits_and_preserves_incomplete_writes() {
     }
     for mode in ["open", "waiting", "timeout"] {
         let root = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "shutdown_recovers_closed_edits_and_preserves_incomplete_writes",
@@ -1336,6 +1337,7 @@ async fn shutdown_recovers_closed_edits_and_preserves_incomplete_writes() {
             .env("FERRIC_EDIT_CHILD", root.path())
             .env("FERRIC_EDIT_MODE", mode)
             .status()
+            .await
             .unwrap();
         assert_eq!(status.code(), Some(42), "{mode}");
         let server = mock_graph().await;
@@ -1422,7 +1424,7 @@ async fn shutdown_flushes_renamed_edits_and_does_not_replay_unlinked_files() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_disconnected_ferricdrive_mount_is_recovered() {
-    if !fuse_available() {
+    if !fuse_available().await {
         skip("no /dev/fuse or fusermount3 available");
         return;
     }
@@ -1455,8 +1457,8 @@ async fn only_a_disconnected_ferricdrive_mount_is_recovered() {
     }
     let root = tempfile::tempdir().unwrap();
     let mount = root.path().join("mount with spaces");
-    std::fs::create_dir(&mount).unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    tokio::fs::create_dir(&mount).await.unwrap();
+    let status = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "only_a_disconnected_ferricdrive_mount_is_recovered",
@@ -1464,24 +1466,35 @@ async fn only_a_disconnected_ferricdrive_mount_is_recovered() {
         ])
         .env("FERRIC_MOUNT_CHILD", root.path())
         .status()
+        .await
         .unwrap();
-    let disconnected = std::fs::read_dir(&mount)
-        .and_then(|mut dir| dir.next().transpose())
-        .err()
-        .and_then(|e| e.raw_os_error());
-    let result = vfs::recover_stale_mount(&mount);
+    let path = mount.clone();
+    let (disconnected, result) = tokio::task::spawn_blocking(move || {
+        let disconnected = std::fs::read_dir(&path)
+            .and_then(|mut dir| dir.next().transpose())
+            .err()
+            .and_then(|e| e.raw_os_error());
+        (disconnected, vfs::recover_stale_mount(&path))
+    })
+    .await
+    .unwrap();
     if result.is_err() && disconnected == Some(libc::ENOTCONN) {
         // The fixture is ours, even when the code under test refused it.
-        let _ = std::process::Command::new("fusermount3")
+        let _ = tokio::process::Command::new("fusermount3")
             .arg("-uz")
             .arg(&mount)
-            .status();
+            .status()
+            .await;
     }
     assert_eq!(status.code(), Some(42));
     assert_eq!(disconnected, Some(libc::ENOTCONN));
     result.unwrap();
-    assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 0);
-    std::fs::write(mount.join("local"), b"kept").unwrap();
-    vfs::recover_stale_mount(&mount).unwrap();
-    assert_eq!(std::fs::read(mount.join("local")).unwrap(), b"kept");
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 0);
+        std::fs::write(mount.join("local"), b"kept").unwrap();
+        vfs::recover_stale_mount(&mount).unwrap();
+        assert_eq!(std::fs::read(mount.join("local")).unwrap(), b"kept");
+    })
+    .await
+    .unwrap();
 }

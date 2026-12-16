@@ -29,6 +29,19 @@ pub fn retry_delay(attempts: u32) -> chrono::Duration {
     chrono::Duration::seconds(secs)
 }
 
+impl PendingUpload {
+    /// Adopt the server ID only after committing a successful upload.
+    /// Linking first prevents a collision from replacing either cache file.
+    pub async fn adopt_cache_file(&self, new_id: &str) -> std::io::Result<()> {
+        if self.item_id == new_id {
+            return Ok(());
+        }
+        let dest = self.source_path.with_file_name(new_id);
+        tokio::fs::hard_link(&self.source_path, dest).await?;
+        tokio::fs::remove_file(&self.source_path).await
+    }
+}
+
 impl SyncEngine {
     /// Uploads still waiting to succeed.
     pub async fn pending_uploads(&self) -> usize {
@@ -169,7 +182,8 @@ impl SyncEngine {
         entry: &PendingUpload,
         etag: Option<&str>,
     ) -> Result<DriveItem, GraphError> {
-        let size = std::fs::metadata(&entry.source_path)
+        let size = tokio::fs::metadata(&entry.source_path)
+            .await
             .map(|m| m.len())
             .unwrap_or(0);
 
@@ -237,11 +251,13 @@ impl SyncEngine {
         let Ok(Some(mut item)) = self.db.get_item_by_id(&entry.item_id).await else {
             return;
         };
-        item.size = updated.size.unwrap_or_else(|| {
-            std::fs::metadata(&entry.source_path)
+        item.size = match updated.size {
+            Some(size) => size,
+            None => tokio::fs::metadata(&entry.source_path)
+                .await
                 .map(|m| m.len())
-                .unwrap_or(0)
-        });
+                .unwrap_or(0),
+        };
         item.etag = updated.e_tag;
         item.ctag = updated.c_tag;
         item.modified_at = updated.last_modified_date_time;
@@ -257,11 +273,8 @@ impl SyncEngine {
                 return;
             }
         }
-        if entry.item_id != item.id {
-            let dest = entry.source_path.with_file_name(&item.id);
-            if std::fs::hard_link(&entry.source_path, dest).is_ok() {
-                let _ = std::fs::remove_file(&entry.source_path);
-            }
+        if let Err(e) = entry.adopt_cache_file(&item.id).await {
+            warn!("Could not move uploaded cache file to its new ID: {e}");
         }
         let _ = self.event_tx.send(SyncEvent::ItemStateChanged {
             path,
@@ -273,6 +286,34 @@ impl SyncEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cache_adoption_preserves_both_files_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let upload = PendingUpload {
+            item_id: "_local_1".into(),
+            parent_id: "root".into(),
+            name: "doc".into(),
+            source_path: dir.path().join("_local_1"),
+            attempts: 0,
+            next_attempt: Utc::now(),
+            last_error: None,
+        };
+        let occupied = dir.path().join("occupied");
+        tokio::fs::write(&upload.source_path, b"new").await.unwrap();
+        tokio::fs::write(&occupied, b"existing").await.unwrap();
+        upload.adopt_cache_file(&upload.item_id).await.unwrap();
+        let err = upload.adopt_cache_file("occupied").await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(tokio::fs::read(&occupied).await.unwrap(), b"existing");
+        assert_eq!(tokio::fs::read(&upload.source_path).await.unwrap(), b"new");
+        upload.adopt_cache_file("available").await.unwrap();
+        assert!(!tokio::fs::try_exists(&upload.source_path).await.unwrap());
+        assert_eq!(
+            tokio::fs::read(dir.path().join("available")).await.unwrap(),
+            b"new"
+        );
+    }
 
     #[test]
     fn backoff_grows_then_saturates() {

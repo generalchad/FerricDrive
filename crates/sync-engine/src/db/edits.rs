@@ -204,31 +204,35 @@ impl Database {
     pub(crate) async fn evict_cache_file(&self, id: &str, path: &Path) -> Result<bool> {
         let id = id.to_owned();
         let path = path.to_owned();
-        self.with_conn(move |conn| {
-            let protected: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM upload_queue WHERE item_id=?1)
-                 OR EXISTS(SELECT 1 FROM failed_uploads WHERE item_id=?1 AND snapshot IS NULL)
-                 OR EXISTS(SELECT 1 FROM items WHERE id=?1 AND pinned=1)",
-                [&id],
-                |r| r.get(0),
-            )?;
-            if protected || id.starts_with("_local_") || id.starts_with("conflict-") {
-                return Ok(false);
-            }
-            match std::fs::remove_file(path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                other => other?,
-            }
-            conn.execute(
-                "UPDATE items SET is_placeholder=1,
-                 sync_state=CASE WHEN sync_state='conflict' THEN sync_state ELSE 'cloud_only' END
-                 WHERE id=?1",
-                [id],
-            )?;
-            Ok(true)
-        })
-        .await
+        self.with_conn(move |conn| evict_cache_file_locked(conn, &id, &path))
+            .await
     }
+}
+
+// with_conn runs this on Tokio's blocking pool. Keep the unlink inside
+// the critical section so a new edit cannot start after the final check.
+fn evict_cache_file_locked(conn: &Connection, id: &str, path: &Path) -> Result<bool> {
+    let protected: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM upload_queue WHERE item_id=?1)
+         OR EXISTS(SELECT 1 FROM failed_uploads WHERE item_id=?1 AND snapshot IS NULL)
+         OR EXISTS(SELECT 1 FROM items WHERE id=?1 AND pinned=1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if protected || id.starts_with("_local_") || id.starts_with("conflict-") {
+        return Ok(false);
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        other => other?,
+    }
+    conn.execute(
+        "UPDATE items SET is_placeholder=1,
+         sync_state=CASE WHEN sync_state='conflict' THEN sync_state ELSE 'cloud_only' END
+         WHERE id=?1",
+        [id],
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]

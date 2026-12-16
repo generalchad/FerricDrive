@@ -38,8 +38,12 @@ async fn main() -> Result<()> {
     let pid_dir = dirs::runtime_dir()
         .or_else(dirs::cache_dir)
         .context("cannot locate a user directory for the daemon lock")?;
-    std::fs::create_dir_all(&pid_dir).context("create daemon lock directory")?;
-    let _instance = instance::Instance::acquire(&pid_dir.join("onedrive-linux.pid"))?;
+    let _instance = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&pid_dir).context("create daemon lock directory")?;
+        instance::Instance::acquire(&pid_dir.join("onedrive-linux.pid"))
+    })
+    .await
+    .context("daemon lock task failed")??;
 
     // ── First-run setup ────────────────────────────────────────────────────────
     // If no config file exists yet, run the automatic admin setup flow.
@@ -56,9 +60,13 @@ async fn main() -> Result<()> {
     }
 
     // ── Config ─────────────────────────────────────────────────────────────────
-    let config = Config::load().context("load config")?;
-    let config = Arc::new(config);
-    vfs::recover_stale_mount(&config.sync_dir).context("check previous mount")?;
+    let config = tokio::task::spawn_blocking(|| -> Result<_> {
+        let config = Config::load().context("load config")?;
+        vfs::recover_stale_mount(&config.sync_dir).context("check previous mount")?;
+        Ok(Arc::new(config))
+    })
+    .await
+    .context("mount recovery task failed")??;
     tokio::fs::create_dir_all(&config.sync_dir)
         .await
         .context("create sync_dir")?;
@@ -106,8 +114,12 @@ async fn main() -> Result<()> {
     // whatever is still waiting out its debounce.
     let mut pending_uploads = None;
     let mount_handle = if config.on_demand {
-        let mountpoint = config.sync_dir.clone();
-        vfs::prepare_mountpoint(&mountpoint).context("prepare mountpoint")?;
+        let target = config.sync_dir.clone();
+        tokio::task::spawn_blocking(move || vfs::prepare_mountpoint(&target))
+            .await
+            .context("mount preparation task failed")?
+            .context("prepare mountpoint")?;
+        let mountpoint = &config.sync_dir;
 
         let fs = vfs::OneDriveFS::new(
             Arc::clone(&db),
@@ -129,7 +141,7 @@ async fn main() -> Result<()> {
 
         let mount_options = vfs::mount_options();
         let handle = Session::new(mount_options)
-            .mount_with_unprivileged(fs, &mountpoint)
+            .mount_with_unprivileged(fs, mountpoint)
             .await
             .context("mount FUSE filesystem")?;
 

@@ -1062,7 +1062,6 @@ impl Filesystem for OneDriveFS {
         let db = Arc::clone(&self.db);
         // Needed to adopt the real OneDrive ID once the upload of a
         // locally created file returns one — see below.
-        let cache_dir = self.cache_dir.clone();
         let inodes = Arc::clone(&self.inodes);
         let modes = Arc::clone(&self.modes);
         let id_to_inode = Arc::clone(&self.id_to_inode);
@@ -1137,9 +1136,13 @@ impl Filesystem for OneDriveFS {
                     .await
                 {
                     Ok(updated) => {
-                        let new_size = updated.size.unwrap_or_else(|| {
-                            std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0)
-                        });
+                        let new_size = match updated.size {
+                            Some(size) => size,
+                            None => tokio::fs::metadata(&cache_path)
+                                .await
+                                .map(|m| m.len())
+                                .unwrap_or(0),
+                        };
                         // Re-read from DB to get current name/local_path — a
                         // concurrent rename() may have changed them while we
                         // were uploading. Without this, we'd overwrite the
@@ -1178,7 +1181,7 @@ impl Filesystem for OneDriveFS {
                                         item.name
                                     );
                                 }
-                                let _ = std::fs::remove_file(&cache_path);
+                                let _ = tokio::fs::remove_file(&cache_path).await;
                                 return;
                             }
                             Err(e) => {
@@ -1252,10 +1255,9 @@ impl Filesystem for OneDriveFS {
                                     modes.insert(updated_item.id.clone(), mode);
                                 }
                             }
-                            if std::fs::hard_link(&cache_path, cache_dir.join(&updated_item.id))
-                                .is_ok()
-                            {
-                                let _ = std::fs::remove_file(&cache_path);
+                            drop(ids);
+                            if let Err(e) = entry.adopt_cache_file(&updated_item.id).await {
+                                warn!("Could not move uploaded cache file to its new ID: {e}");
                             }
                         }
                     }
@@ -1677,13 +1679,14 @@ impl Filesystem for OneDriveFS {
         // a previous daemon's only copy while allocating a new local ID.
         let (tmp_item_id, file) = loop {
             let id = format!("_local_{}_{}", std::process::id(), next_inode());
-            match std::fs::OpenOptions::new()
+            match tokio::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .open(self.cache_dir.join(&id))
+                .await
             {
-                Ok(file) => break (id, file),
+                Ok(file) => break (id, file.into_std().await),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return Err(libc::EIO.into()),
             }
