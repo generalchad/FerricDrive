@@ -1,19 +1,72 @@
-# Contributing Guidelines
+# Contributing to FerricDrive
 
-First off, thank you for considering contributing to this project! It's people like you that make open source such a great community.
+Bug reports, ideas, tests, and code are welcome. By participating, you agree to
+follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-## 1. Where do I go from here?
+## First 15 minutes
 
-If you've noticed a bug or have a feature request, make sure to check the [Issues](../../issues) tab to see if someone else has already created a ticket. If not, go ahead and make one!
+You need a recent stable Rust toolchain and the Linux development packages used
+by D-Bus and FUSE. On Debian or Ubuntu:
 
-## 2. Fork & create a branch
+```bash
+sudo apt install libdbus-1-dev pkg-config libfuse3-dev fuse3
+git clone https://github.com/generalchad/FerricDrive.git
+cd FerricDrive
+cargo build --workspace
+cargo test --workspace
+```
 
-If this is something you think you can fix, then fork the repository and create a branch with a descriptive name.
+The repository has seven crates:
 
-## 3. Implement your fix or feature
+```text
+graph-client       Microsoft Graph and OAuth
+sync-engine        orchestration, SQLite state, local/remote sync
+vfs                FUSE Files On-Demand filesystem
+daemon             process setup, tray, D-Bus, notifications
+tray + flyout      desktop integration and status UI
+cli                odctl control client
+```
 
-At this point, you're ready to make your changes. Feel free to ask for help; everyone is a beginner at first.
+Read `docs/TASKS.md` for the file map and recipes. `docs/CONTEXT.md` explains
+the current behavior, and `docs/ENGINEERING.md` owns the engineering rules.
 
-## 4. Make a Pull Request
+## Report a problem
 
-At this point, you should switch back to the master branch and make sure it's up to date with the main repository. Once your feature branch is up to date, make a Pull Request!
+Use the [issue forms](https://github.com/generalchad/FerricDrive/issues/new/choose)
+for bugs and features. Include the FerricDrive version, distribution, desktop,
+install method, relevant `journalctl` output, and whether Files On-Demand was
+enabled. Redact paths, account names, item names, tokens, and Graph responses.
+
+Report security problems privately as described in
+[`SECURITY.md`](SECURITY.md).
+
+## Make a change
+
+1. Find the smallest crate that owns the behavior. The dependency direction is
+   documented in `docs/CONTEXT.md`.
+2. Follow the matching recipe in `docs/TASKS.md`.
+3. Preserve user data in every partial-failure state. A failed upload, delete,
+   migration, or unmount must remain diagnosable and recoverable.
+4. Add focused unit or integration tests. FUSE behavior belongs in
+   `crates/vfs/tests/`; Graph behavior should use the mock-server patterns in
+   `graph-client` and the VFS round-trip test.
+5. Update `docs/CONTEXT.md` for behavior changes and `CHANGELOG.md` for changes
+   users can notice.
+6. Run the gates:
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The FUSE round-trip test may skip on a development host without `/dev/fuse`.
+CI sets `ONEDRIVE_REQUIRE_FUSE=1` to make that skip a failure.
+
+## Pull requests
+
+Keep a pull request to one logical change. Explain the user-visible outcome,
+failure modes considered, and validation performed. Do not include tokens,
+real OneDrive item names, or a personal database/configuration.
+
+FerricDrive is licensed under the [MIT License](LICENSE).
