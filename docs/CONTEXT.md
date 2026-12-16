@@ -1,0 +1,264 @@
+# CONTEXT
+
+The current FerricDrive architecture and behavior. This document explains where
+responsibility lives and the important non-obvious invariants; it is not a
+second copy of every Rust field or CLI option.
+
+## 1. What FerricDrive is
+
+FerricDrive is a Linux-native OneDrive client. It authenticates to Microsoft
+Graph, records remote metadata in SQLite, downloads or uploads content, and can
+present Files On-Demand through FUSE. A daemon is the long-running owner. A
+session D-Bus service lets the tray, flyout, and `odctl` inspect and control it.
+
+The executable and service names still use the historical `onedrive-*` naming:
+`onedrive-daemon`, `onedrive-flyout`, `odctl`, and
+`onedrive-linux.service`.
+
+## 2. Current status
+
+The repository implements:
+
+- device-code and browser/PKCE OAuth authentication;
+- Microsoft Graph delta polling and resumable transfers;
+- full local sync and FUSE-backed Files On-Demand;
+- selective top-level folders and filename exclusions;
+- pinning, cache limits, free-space, and upload retry persistence;
+- conflict preservation, QuickXorHash download validation, and ETag upload
+  preconditions;
+- a system tray, egui flyout, graphical settings, and `odctl`;
+- Dolphin xattr-based state overlays and right-click actions.
+
+The system is pre-1.0 and needs real-account dogfooding before stability and
+cross-distribution support should be treated as broad production support.
+Failures and unfinished release/product work are tracked in `ROADMAP.md` and
+`TASKS.md`.
+
+## 3. Architecture
+
+```text
+                tray / flyout / odctl
+                        |
+                     session D-Bus
+                        |
+                     daemon
+                    /   |   \
+            sync-engine vfs tray
+                 \       /
+                graph-client
+                     |
+             Microsoft Graph
+```
+
+### Crate responsibilities
+
+| Crate | Responsibility |
+| --- | --- |
+| `graph-client` | OAuth tokens, browser and device-code flows, Graph models, delta requests, uploads/downloads, retry and integrity checks. |
+| `sync-engine` | Configuration, SQLite, item state/events, delta reconciliation, local watcher, upload queue, pinning, cache policy, and sync orchestration. |
+| `vfs` | Linux FUSE filesystem, inode/handle tables, cache hydration, writes, delete/rename behavior, xattrs, local modes, and symlinks. |
+| `daemon` | First-run setup, authentication, engine startup, mount lifecycle, D-Bus, notifications, tray integration, and signal shutdown. |
+| `tray` | StatusNotifier tray, menu actions, icon state, flyout launch, and folder opening. |
+| `flyout` | egui status UI, storage/actions, recent activity, sign-in, and settings. |
+| `cli` | `odctl` D-Bus client and local pin-status queries. |
+
+`graph-client` and `sync-engine` own reusable behavior. The binaries are
+integration surfaces. `vfs` bridges SQLite state and Graph to kernel-visible
+filesystem operations but does not own remote sync policy.
+
+## 4. State and persistence
+
+Default XDG locations are:
+
+| Data | Location |
+| --- | --- |
+| Configuration | `$XDG_CONFIG_HOME/onedrive-linux/config.toml` |
+| OAuth tokens | `$XDG_CONFIG_HOME/onedrive-linux/tokens.json` |
+| SQLite database | `$XDG_DATA_HOME/onedrive-linux/sync.db` |
+| On-demand cache | `$XDG_CACHE_HOME/onedrive-linux/files` |
+| PID file | runtime directory or cache fallback, `onedrive-linux.pid` |
+| Default mount/sync directory | `~/OneDrive` |
+
+The config owns the sync directory, client ID, tenant, exclusions, selected
+folders, transfer settings, on-demand mode, cache size, debounce duration, and
+authentication preference.
+
+`Database` opens SQLite in WAL mode. Its persistent tables cover items, delta
+links, selective-sync exclusions, upload retries and sessions, local POSIX
+modes, and local-only symlinks. A process should never edit the database
+directly while the daemon is running.
+
+`SyncState` is the cross-layer state vocabulary: synced, syncing, error,
+local-only, cloud-only, conflict, pinned, and partial. The FUSE xattr maps
+these states to Dolphin overlay values. The stored string values are a
+compatibility boundary for the database and D-Bus clients.
+
+## 5. Authentication and Graph
+
+`AuthManager` requests `Files.ReadWrite.All`, `offline_access`, and `User.Read`.
+Tokens are stored with restrictive permissions. `auto` chooses browser
+authorization when a graphical display is present and device-code otherwise.
+Browser authorization uses PKCE with a localhost callback.
+
+`GraphClient` uses Microsoft Graph v1.0. It retries selected transient Graph and
+network failures with backoff and honors `Retry-After` for rate limits. A 401 is
+given one refresh attempt. Item names are encoded when used as Graph path
+segments.
+
+Delta sync first resolves the drive root and reuses the persisted delta link.
+A `410 resyncRequired` clears that link and retries as a full delta. A full
+response is also the opportunity to reconcile missing items for selected-folder
+and exclusion rules.
+
+Downloads use a temporary/partial file and atomic completion. QuickXorHash is
+checked when Graph supplies it. Large files use upload sessions above 4 MiB;
+session URLs are persisted so an interrupted upload can resume while Graph
+still accepts the session.
+
+## 6. Sync modes
+
+### Files On-Demand
+
+This is the default. Remote metadata appears in the FUSE mount and files report
+their real cloud size while content remains outside the mount in the cache.
+Reading a cloud-only file hydrates it before the VFS answers the operation.
+The operation returns an error rather than partial or incorrectly sized content
+when hydration cannot complete.
+
+FUSE writes to cache-backed handles. A close schedules an upload after the
+configured quiet period (900 seconds by default). Shutdown flushes waiting
+edits and waits up to 60 seconds. Any upload still unsent remains queued or
+cached for the next start.
+
+Pinning is asynchronous: a D-Bus call queues work. A folder pin downloads all
+applicable descendants and marks them protected from eviction. Unpinning
+converts eligible items back to cloud-only.
+
+The cache limit is enforced with LRU candidates. Automatic eviction protects
+files used within the last hour, pinned files, temporary download parts, and
+files backing queued uploads. Explicit **Free up space** removes the age grace
+but keeps the other protections, so the cache can legitimately remain above a
+configured limit.
+
+### Full local sync
+
+With `on_demand = false`, the sync directory contains downloaded files and the
+local watcher observes ordinary filesystem changes. It debounces create/modify
+activity and uploads selected, non-excluded files. Deletes and folder creates
+are sent through Graph. This mode does not mount FUSE.
+
+## 7. Selective sync and exclusions
+
+`sync_folders` selects top-level remote folders. If non-empty, unselected items
+are not recorded in the mount/database by the delta path and are left untouched
+in OneDrive. Selective reconciliation removes stale selected-folder database
+entries after a full sync.
+
+`excluded_patterns` filters local and remote names. Matching is
+case-insensitive, and FUSE enforces exclusions even though the ordinary local
+watcher is not active in on-demand mode. Excluding a path never means deleting
+its remote counterpart.
+
+## 8. Uploads, retries, and conflicts
+
+Ordinary updates use the recorded ETag in `If-Match`. A Graph precondition
+failure is a conflict, not permission to overwrite. Conflict paths preserve a
+local copy where the active flow can do so and expose conflict state in the
+database, UI, and D-Bus.
+
+Failed uploads enter the SQLite retry queue. The daemon drains up to eight due
+entries at a time every 15 seconds with exponential delays. After eight
+attempts, it marks the item as error, emits `UploadFailed`, and stops automatic
+retry. A missing source file is also removed from the queue because there is no
+content left to upload. Queue insertion failures are logged as a possible data
+loss; they must not be reported as success.
+
+Small uploads use a normal Graph upload. Large uploads remember the Graph
+upload-session URL and resume from the returned offset if the session remains
+valid. Expired sessions restart from byte zero.
+
+## 9. FUSE details
+
+`OneDriveFS` maintains:
+
+- in-memory inode lookup/reference counts, dropped on FUSE `forget`;
+- open cache-backed file handles;
+- dirty handles that need upload behavior;
+- item ID/inode maps;
+- a bounded 15-second folder-state cache for overlays;
+- locally persisted POSIX modes;
+- local-only symlink records.
+
+Folders aggregate descendant state for file-manager overlays. The
+`user.onedrive.syncstate` xattr is the contract with the Dolphin plugin. The
+current values are guarded by `crates/vfs/tests/xattr_states_have_overlays.rs`.
+
+FUSE local modes and symlinks are local metadata; OneDrive does not receive
+them as equivalent Graph properties.
+
+`prepare_mountpoint` moves pre-existing contents to a backup when switching to
+the FUSE mount; it must never simply delete the old directory.
+
+## 10. Daemon and process lifecycle
+
+At startup the daemon:
+
+1. creates a single-instance PID guard;
+2. runs first-use Azure application setup when config is missing;
+3. loads config and authenticates;
+4. opens SQLite and starts the sync engine;
+5. mounts FUSE when on-demand is enabled;
+6. starts the tray, event collectors, D-Bus, and notifications;
+7. waits for SIGINT/SIGTERM.
+
+Shutdown flushes debounced edits for at most 60 seconds, unmounts FUSE, and
+removes the PID file. A panic hook attempts a lazy unmount to avoid leaving a
+ghost mount.
+
+Tray startup failure is non-fatal in a headless environment. D-Bus failure is
+logged; the sync daemon can continue, but `odctl` and the UIs cannot control it.
+
+## 11. D-Bus and user controls
+
+The daemon claims `com.onedrive.linux1` at `/com/onedrive/linux1`, interface
+`com.onedrive.linux1`. The API exposes status, pause/resume, bounded attention
+items, recent activity, progress, quota, cache, pin/conflict lists, folder
+selection data, authentication state, and control methods.
+
+Large list operations are bounded or represented as aggregate counts so polling
+the tray/flyout does not send the full item table over D-Bus. Pin/unpin and
+force-sync spawn work and return immediately; callers must observe later state
+for completion.
+
+`odctl sync [PATH]` uploads the named file. With no path it currently targets
+the configured sync directory itself, which is not the same as a forced full
+delta pass. Prefer the delta poll for whole-drive refresh until this command is
+redesigned.
+
+## 12. Known limitations
+
+- First-run Azure application setup and installer behavior remain dependent on
+  external CLI/portal availability and user permissions.
+- The upload retry queue is finite by design; terminal failures need user
+  intervention and recovery tooling.
+- Cache limits can be exceeded by protected/recent content.
+- FUSE operations surface whole-file hydration/download failure; no partial
+  content is presented.
+- Release binaries are not signed, and `install.sh` still names the legacy
+  upstream repository.
+- A release path, database schema version, and cross-version migration policy
+  are not yet as explicit as the current behavior deserves.
+- Desktop integration varies by distribution and StatusNotifier implementation.
+- Real-account, long-running, offline/reconnect, and large-drive validation is
+  still an ongoing acceptance activity.
+
+## 13. Glossary
+
+- **Delta:** Graph's incremental change stream for a drive.
+- **FUSE mount:** the filesystem shown at the sync directory in on-demand mode.
+- **Hydration:** downloading a cloud-only item's content into the cache.
+- **Placeholder:** database-backed file metadata whose content is not cached.
+- **Pinned:** an item the user asked to remain available on this device.
+- **Unsent edit:** local content protected because OneDrive has not accepted it.
+- **ETag:** Graph's revision token used by update preconditions.
+- **QuickXorHash:** Microsoft Graph's content hash used to verify downloads.
