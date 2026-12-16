@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(onedrive-overlay-plugin)
 
 set(CMAKE_CXX_STANDARD 17)
+set(QT_DEFAULT_MAJOR_VERSION 6)
 
 find_package(ECM REQUIRED NO_MODULE)
 set(CMAKE_MODULE_PATH ${ECM_MODULE_PATH})
