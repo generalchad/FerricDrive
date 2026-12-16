@@ -366,11 +366,9 @@ pub fn render_icon_previews(dir: &std::path::Path) -> anyhow::Result<()> {
             let mut pixmap = tiny_skia::Pixmap::new(icon.width as u32, icon.height as u32)
                 .ok_or_else(|| anyhow::anyhow!("pixmap alloc"))?;
             // Convert ARGB network order back to RGBA for PNG encoding.
-            for (dst, src) in pixmap
-                .data_mut()
-                .chunks_exact_mut(4)
-                .zip(icon.data.chunks_exact(4))
-            {
+            let destination_pixels = pixmap.data_mut().as_chunks_mut::<4>().0;
+            let source_pixels = icon.data.as_chunks::<4>().0;
+            for (dst, src) in destination_pixels.iter_mut().zip(source_pixels) {
                 dst.copy_from_slice(&[src[1], src[2], src[3], src[0]]);
             }
             pixmap.save_png(dir.join(format!("{name}-{}.png", icon.width)))?;

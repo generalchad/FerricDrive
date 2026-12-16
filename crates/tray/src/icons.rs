@@ -164,7 +164,7 @@ fn draw_badge(pixmap: &mut Pixmap, t: Transform, state: IconState) {
 /// network byte order (A, R, G, B per pixel).
 fn rgba_to_argb_network(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         out.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
     }
     out
