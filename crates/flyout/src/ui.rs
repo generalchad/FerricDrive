@@ -553,7 +553,7 @@ Sync resumes automatically.",
             // ── Conflicts ─────────────────────────────────────────────
             // Shown above recent activity because it is the one thing here
             // that needs a decision from the user rather than just informing
-            // them. Both versions exist on disk; nothing is lost either way.
+            // them. The recovery copy can outlive the original item.
             if !s.conflicts.is_empty() {
                 ui.label(
                     RichText::new("CHANGED IN BOTH PLACES")
@@ -563,9 +563,8 @@ Sync resumes automatically.",
                 );
                 ui.label(
                     RichText::new(
-                        "These were edited here and on OneDrive. Your version was kept \
-                         alongside the one from OneDrive — open them and keep whichever \
-                         you want.",
+                        "These files changed in both places. Check odctl failed-uploads \
+                         and use odctl recover-upload to save your version for comparison.",
                     )
                     .color(MUTED)
                     .size(11.0),

@@ -24,6 +24,9 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 - Files On-Demand protects pending edits from cache cleanup and retries
   closed edits after a restart. Interrupted writes are available for review
   through `odctl failed-uploads`.
+- Repeated Files On-Demand conflicts now keep separate private copies.
+  Use `odctl failed-uploads` and `odctl recover-upload` to export each
+  version even after cache cleanup or restart.
 
 ### Documentation
 

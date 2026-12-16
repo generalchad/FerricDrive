@@ -309,26 +309,18 @@ impl SyncEngine {
 
         if self.config.on_demand {
             // Check if this item is already pinned in the DB — if so, keep it local.
-            let is_pinned = self
-                .db
-                .get_item_by_id(&item.id)
-                .await
-                .ok()
-                .flatten()
-                .map(|i| i.pinned)
-                .unwrap_or(false);
-
-            if is_pinned {
+            let existing = self.db.get_item_by_id(&item.id).await.ok().flatten();
+            if let Some(existing) = existing.filter(|i| i.pinned) {
                 // Ensure it's downloaded to cache.
                 if let Some(cache_dir) = &self.cache_dir {
                     let cache_path = cache_dir.join(&item.id);
-                    if !cache_path.exists() {
+                    if existing.is_placeholder || !cache_path.exists() {
                         if let Err(e) = self
                             .graph
                             .download_file_resumable(&item.id, &cache_path, item.e_tag.as_deref())
                             .await
                         {
-                            warn!("Pinned item {} download failed: {e}", item.id);
+                            return Err(e.into());
                         }
                     }
                 }
@@ -583,7 +575,10 @@ impl SyncEngine {
                 None => continue,
             };
 
-            if protected.contains(&name) || name.starts_with("_local_") {
+            if protected.contains(&name)
+                || name.starts_with("_local_")
+                || name.starts_with("conflict-")
+            {
                 continue;
             }
             // Leftover .tmp files are partial downloads, kept so an interrupted

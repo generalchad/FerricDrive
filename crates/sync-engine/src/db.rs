@@ -80,6 +80,7 @@ const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[
     Database::migrate_v1,
     Database::migrate_v2,
     Database::migrate_v3,
+    Database::migrate_v4,
 ];
 
 impl Database {
@@ -236,6 +237,14 @@ impl Database {
                  snapshot TEXT
              );
              CREATE INDEX failed_sources ON failed_uploads(item_id) WHERE snapshot IS NULL;",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_v4(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "ALTER TABLE failed_uploads ADD COLUMN conflict_path TEXT;
+             CREATE INDEX active_conflicts ON failed_uploads(id) WHERE conflict_path IS NOT NULL;",
         )?;
         Ok(())
     }
@@ -884,14 +893,20 @@ impl Database {
         attempts: u32,
         reason: String,
         snapshot: Option<String>,
+        conflict: bool,
     ) -> Result<bool> {
         let entry = entry.clone();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
+            let conflict_path: Option<String> = if conflict {
+                tx.query_row("SELECT local_path FROM items WHERE id=?1", [&entry.item_id],|r|r.get(0))?
+            } else {
+                None
+            };
             let moved = tx.execute(
                 "INSERT INTO failed_uploads
-                    (item_id, parent_id, name, source_path, attempts, reason, snapshot)
-                 SELECT item_id, parent_id, name, source_path, ?4, ?5, ?6 FROM upload_queue
+                    (item_id, parent_id, name, source_path, attempts, reason, snapshot, conflict_path)
+                 SELECT item_id, parent_id, name, source_path, ?4, ?5, ?6, ?7 FROM upload_queue
                  WHERE item_id = ?1 AND attempts = ?2 AND next_attempt = ?3",
                 params![
                     entry.item_id,
@@ -899,7 +914,7 @@ impl Database {
                     entry.next_attempt.to_rfc3339(),
                     attempts,
                     reason,
-                    snapshot
+                    snapshot, conflict_path
                 ],
             )?;
             if moved == 0 {
@@ -914,11 +929,51 @@ impl Database {
                 [&entry.item_id],
             )?;
             tx.execute(
-                "UPDATE items SET sync_state = 'error' WHERE id = ?1",
-                [&entry.item_id],
+                "UPDATE items SET sync_state=?2,
+                 is_placeholder=CASE WHEN ?3 THEN 1 ELSE is_placeholder END WHERE id=?1",
+                params![entry.item_id,if conflict {"conflict"} else {"error"},
+                    conflict && snapshot.is_some() && !entry.item_id.starts_with("_local_")],
             )?;
             tx.commit()?;
             Ok(true)
+        })
+        .await
+    }
+
+    // A delta may replace the item or its state before the next UI poll.
+    // Keep reporting the original path until the user exports that version.
+    pub(crate) async fn active_conflicts(&self, limit: usize) -> Result<Vec<(PathBuf, String)>> {
+        let dir = self.recovery_dir.clone();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT conflict_path,snapshot FROM failed_uploads
+                WHERE conflict_path IS NOT NULL ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map([limit as i64], |r| {
+                    let path: String = r.get(0)?;
+                    let name: Option<String> = r.get(1)?;
+                    let kept = name
+                        .filter(|n| Path::new(n).file_name() == Some(n.as_ref()))
+                        .map(|n| dir.join(n))
+                        .filter(|p| p.is_file())
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    Ok((PathBuf::from(path), kept))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub(crate) async fn mark_exported(&self, id: i64) -> Result<()> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE failed_uploads SET conflict_path=NULL WHERE id=?1",
+                [id],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -1557,14 +1612,14 @@ pub(crate) mod tests {
         let current = pending("a", 1, Utc::now());
         db.enqueue_upload(&current).await.unwrap();
         assert!(!db
-            .fail_upload(&old, 8, "failure".into(), None)
+            .fail_upload(&old, 8, "failure".into(), None, false)
             .await
             .unwrap());
         assert_eq!(db.pending_upload_count().await.unwrap(), 1);
         for _ in 0..51 {
             db.enqueue_upload(&current).await.unwrap();
             assert!(db
-                .fail_upload(&current, 8, "failure".into(), None)
+                .fail_upload(&current, 8, "failure".into(), None, false)
                 .await
                 .unwrap());
         }

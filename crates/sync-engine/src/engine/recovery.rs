@@ -26,7 +26,7 @@ fn private_copy(source: &Path, dir: &Path) -> Result<NamedTempFile> {
     Ok(copy)
 }
 
-fn snapshot(source: &Path, dir: &Path) -> Result<String> {
+pub(crate) fn snapshot(source: &Path, dir: &Path) -> Result<String> {
     std::fs::create_dir_all(dir)?;
     let copy = private_copy(source, dir)?;
     let name = copy
@@ -42,14 +42,27 @@ fn snapshot(source: &Path, dir: &Path) -> Result<String> {
     Ok(name)
 }
 
-impl SyncEngine {
-    pub(super) async fn stop_upload(
+impl Database {
+    /// The initial FUSE upload and a restarted retry use the same durable
+    /// history. Losing the queue race means a newer edit owns the bytes.
+    pub async fn preserve_conflict(&self, entry: &PendingUpload) -> Result<bool> {
+        self.preserve_upload(
+            entry,
+            entry.attempts.saturating_add(1),
+            "File changed on OneDrive".into(),
+            true,
+        )
+        .await
+    }
+
+    async fn preserve_upload(
         &self,
         entry: &PendingUpload,
         attempts: u32,
         mut reason: String,
-    ) {
-        let dir = self.db.recovery_dir.clone();
+        conflict: bool,
+    ) -> Result<bool> {
+        let dir = self.recovery_dir.clone();
         let source = entry.source_path.clone();
         let saved = match tokio::task::spawn_blocking(move || snapshot(&source, &dir)).await {
             Ok(Ok(name)) => Some(name),
@@ -58,9 +71,23 @@ impl SyncEngine {
                 None
             }
         };
+        let recorded = self
+            .fail_upload(entry, attempts, reason, saved.clone(), conflict)
+            .await?;
+        if !recorded {
+            if let Some(name) = saved {
+                let _ = tokio::fs::remove_file(self.recovery_dir.join(name)).await;
+            }
+        }
+        Ok(recorded)
+    }
+}
+
+impl SyncEngine {
+    pub(super) async fn stop_upload(&self, entry: &PendingUpload, attempts: u32, reason: String) {
         match self
             .db
-            .fail_upload(entry, attempts, reason.clone(), saved.clone())
+            .preserve_upload(entry, attempts, reason.clone(), false)
             .await
         {
             Ok(true) => {
@@ -69,12 +96,7 @@ impl SyncEngine {
                     error: reason,
                 });
             }
-            Ok(false) => {
-                if let Some(name) = saved {
-                    let _ = tokio::fs::remove_file(self.db.recovery_dir.join(name)).await;
-                }
-                debug!("A newer edit superseded this upload");
-            }
+            Ok(false) => debug!("A newer edit superseded this upload"),
             Err(e) => error!("Could not record failed upload, leaving it queued: {e}"),
         }
     }
@@ -118,9 +140,10 @@ impl SyncEngine {
                 .persist_noclobber(parent.join(name))
                 .map_err(|e| e.error)
                 .context("cannot save recovery copy, choose a new filename")?;
-            Ok(())
+            Ok::<_, anyhow::Error>(())
         })
-        .await?
+        .await??;
+        self.db.mark_exported(id).await
     }
 }
 
@@ -251,5 +274,100 @@ mod tests {
             .await
             .is_err());
         assert!(!copy.exists());
+    }
+    #[tokio::test]
+    async fn repeated_retry_conflicts_have_independent_exports_after_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::header("if-match", "etag1"))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let first = engine(root, &server.uri());
+        for bytes in [b"one", b"two"] {
+            let entry = queue(&first).await;
+            fs::write(&entry.source_path, bytes).unwrap();
+            first.drain_upload_queue().await;
+            assert_eq!(first.pending_uploads().await, 0);
+        }
+        drop(first);
+        let restarted = engine(root, &server.uri());
+        restarted.cleanup_cache().await;
+        restarted.free_up_space().await;
+        let conflicts = restarted.conflicts(50).await;
+        assert_eq!(conflicts.len(), 2);
+        assert_ne!(conflicts[0].1, conflicts[1].1);
+        assert_eq!(restarted.conflicts(1).await.len(), 1);
+        let failures = restarted.failed_uploads(0).await.unwrap();
+        assert_eq!(failures.len(), 2);
+        let path = root.join("saved");
+        restarted
+            .recover_upload(failures[0].0, path.clone())
+            .await
+            .unwrap();
+        assert!(restarted
+            .recover_upload(failures[1].0, path.clone())
+            .await
+            .is_err());
+        assert_eq!(fs::read(path).unwrap(), b"one");
+        assert_eq!(restarted.conflicts(50).await.len(), 1);
+        restarted
+            .recover_upload(failures[1].0, root.join("other"))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(root.join("other")).unwrap(), b"two");
+        assert!(restarted.conflicts(50).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_conflict_snapshot_exposes_no_invented_copy_and_keeps_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let engine = engine(root, "unused");
+        let entry = queue(&engine).await;
+        fs::write(&entry.source_path, b"unsent").unwrap();
+        fs::write(root.join("recovery"), b"blocked").unwrap();
+        assert!(engine.db.preserve_conflict(&entry).await.unwrap());
+        assert_eq!(
+            engine.conflicts(50).await,
+            vec![(root.join("mount/doc"), String::new())]
+        );
+        assert!(
+            !engine
+                .db
+                .get_item_by_id("item")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_placeholder
+        );
+        assert!(engine
+            .db
+            .begin_edit("item", &entry.source_path)
+            .await
+            .is_err());
+        engine.unpin_item(&root.join("mount/doc")).await.unwrap();
+        assert_eq!(engine.free_up_space().await, 0);
+        engine.cleanup_cache().await;
+        let id = engine.failed_uploads(0).await.unwrap()[0].0;
+        engine
+            .recover_upload(id, root.join("export"))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(root.join("export")).unwrap(), b"unsent");
+        // Once storage is available again a new write can proceed only
+        // after preserving the old version independently.
+        fs::remove_file(root.join("recovery")).unwrap();
+        engine
+            .db
+            .begin_edit("item", &entry.source_path)
+            .await
+            .unwrap();
+        fs::write(&entry.source_path, b"later").unwrap();
+        engine.recover_upload(id, root.join("again")).await.unwrap();
+        assert_eq!(fs::read(root.join("again")).unwrap(), b"unsent");
     }
 }

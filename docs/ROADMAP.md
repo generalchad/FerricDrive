@@ -83,8 +83,8 @@ stress and live-account validation rather than a major missing subsystem.
 
 QuickXorHash, resumable downloads/uploads, durable upload sessions and retry
 entries, ETag update preconditions, conflict copies, and bounded retry are
-implemented. Stopped uploads have durable records and local export via
-`odctl`. Live-account conflict and offline acceptance remain open.
+implemented. Stopped uploads and FUSE conflicts have durable records and local
+export via `odctl`. A mount and private D-Bus test covers conflict recovery. Live-account conflict and offline acceptance remain open.
 
 ### M4 - Desktop and CLI controls
 
@@ -105,7 +105,7 @@ newer-version guard are in place. FUSE edits survive the quiet period and
 shutdown timeout in SQLite. Process restart tests cover closed and interrupted
 edits, and a mount test exercises shutdown flush. Remaining work includes
 
-- recovery commands for conflict and stale mount states;
+- recovery guidance for stale mounts;
 - large-backlog tests for pending edits;
 - large-drive and offline/reconnect stress coverage;
 - documented database and token recovery procedures.
@@ -215,7 +215,7 @@ is used to make a Linux parity claim.
 
 ## 6. Recommended execution order
 
-1. Exercise conflict recovery and stale-mount behavior end to end (S4/P2).
+1. Exercise stale-mount and PID recovery end to end (P2).
 2. Correct installer provenance, smoke-test artifacts and sign releases
    (R1/R3/R4).
 3. Build the OneDrive parity matrix and finish sustained real-account

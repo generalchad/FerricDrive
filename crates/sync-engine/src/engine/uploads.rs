@@ -119,11 +119,22 @@ impl SyncEngine {
             }
             match self.upload_resumable(&entry, item.etag.as_deref()).await {
                 Ok(updated) => self.mark_uploaded(&entry, updated).await,
+                Err(GraphError::Conflict | GraphError::Api { status: 409, .. }) => {
+                    match self.db.preserve_conflict(&entry).await {
+                        Ok(true) => {
+                            let _ = self.event_tx.send(SyncEvent::ItemStateChanged {
+                                path: item.local_path,
+                                state: SyncState::Conflict,
+                            });
+                        }
+                        Ok(false) => (),
+                        Err(e) => error!("Cannot record conflict, leaving upload queued: {e}"),
+                    }
+                }
                 Err(e) => {
                     let attempts = entry.attempts.saturating_add(1);
                     // Graph errors can contain response bodies and session URLs.
                     let reason = match &e {
-                        GraphError::Conflict => "File changed on OneDrive".into(),
                         GraphError::Api { status, .. } => format!("Upload failed (HTTP {status})"),
                         GraphError::Auth(_) | GraphError::TokenRefresh(_) => {
                             "Authentication failed".into()
@@ -131,7 +142,7 @@ impl SyncEngine {
                         GraphError::Io(_) => "Local file access failed".into(),
                         _ => "Upload unsuccessful".into(),
                     };
-                    if attempts >= MAX_ATTEMPTS || matches!(e, GraphError::Conflict) {
+                    if attempts >= MAX_ATTEMPTS {
                         self.stop_upload(&entry, attempts, reason).await;
                     } else {
                         if let Err(e) = self

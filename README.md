@@ -228,7 +228,13 @@ use `odctl status` or the flyout to observe completion. `odctl sync PATH`
 requires one regular file. Omitting the path or supplying a directory returns
 an error. Whole-drive changes arrive through normal delta polling.
 
-### Recover a stopped upload
+### Recover a stopped upload or conflict
+
+When a file changes both locally and on OneDrive, the flyout shows the
+conflict. Export your local version and compare it with the OneDrive file.
+Each export clears that version from the active conflict list. You can still
+export it again. If snapshot storage is unavailable, make space for recovery
+copies before editing the affected file again.
 
 With the updated daemon running, use `odctl failed-uploads` to find the
 recovery ID and reason. Choose a new filename outside OneDrive. For example,

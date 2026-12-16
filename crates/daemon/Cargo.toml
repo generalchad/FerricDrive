@@ -28,3 +28,7 @@ chrono.workspace = true
 [dev-dependencies]
 tempfile = "3"
 toml.workspace = true
+graph-client = { path = "../graph-client", features = ["test-util"] }
+wiremock = "0.6"
+serde_json.workspace = true
+zbus = { version = "5", features = ["tokio","p2p"] }

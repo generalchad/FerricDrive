@@ -854,7 +854,7 @@ impl Filesystem for OneDriveFS {
     async fn open(&self, _req: Request, inode: u64, flags: u32) -> FuseResult<ReplyOpen> {
         debug!("open inode={inode} flags={flags:#o}");
 
-        let item = self.resolve_item(inode).await.ok_or(libc::ENOENT)?;
+        let mut item = self.resolve_item(inode).await.ok_or(libc::ENOENT)?;
         let item_id = item.id.clone();
 
         // Cache file lives OUTSIDE the FUSE mountpoint to avoid recursive FUSE calls.
@@ -868,6 +868,23 @@ impl Filesystem for OneDriveFS {
             let db = Arc::clone(&self.db);
             let id = item_id.clone();
             let path = cache_path.clone();
+            // A delta may already have passed the competing change while
+            // this edit was protected. Refresh size and revision together.
+            if item.sync_state == SyncState::Conflict {
+                let remote =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), graph.get_item(&id))
+                        .await
+                        .map_err(|_| libc::EIO)?
+                        .map_err(|_| libc::EIO)?;
+                if remote.id != id || !remote.is_file() || remote.e_tag.is_none() {
+                    return Err(libc::EIO.into());
+                }
+                item.size = remote.size.ok_or(libc::EIO)?;
+                item.etag = remote.e_tag;
+                item.ctag = remote.c_tag;
+                item.modified_at = remote.last_modified_date_time;
+                db.upsert_item(&item).await.map_err(|_| libc::EIO)?;
+            }
             let etag = item.etag.clone();
 
             // 30-second timeout so a hung download never freezes Dolphin. A
@@ -1242,29 +1259,12 @@ impl Filesystem for OneDriveFS {
                             }
                         }
                     }
-                    // The file changed on OneDrive since we last
-                    // saw it. Both versions are real work, so keep
-                    // both: the user's edit is preserved in the
-                    // cache under a conflict name, and the next
-                    // delta brings the remote version back down.
-                    Err(graph_client::GraphError::Conflict) => {
-                        let conflict_name = conflict_copy_name(&item.name);
-                        let conflict_path =
-                            cache_path.with_file_name(format!("conflict-{}", item.id));
-                        if let Err(e) = std::fs::copy(&cache_path, &conflict_path) {
-                            error!(
-                                "conflict on {}: could not preserve the local copy: {e}",
-                                item.name
-                            );
-                            return;
-                        }
-                        warn!(
-                            "conflict on {}: it changed on OneDrive too; \
-                                         your version kept as {conflict_name}",
-                            item.name
-                        );
-                        if let Err(e) = db.finish_conflict(&entry).await {
-                            error!("could not mark {} conflicted: {e}", item.name);
+                    Err(
+                        graph_client::GraphError::Conflict
+                        | graph_client::GraphError::Api { status: 409, .. },
+                    ) => {
+                        if let Err(e) = db.preserve_conflict(&entry).await {
+                            error!("Cannot record conflict, retained for restart: {e}");
                         }
                     }
                     Err(_) => {
@@ -1380,6 +1380,10 @@ impl Filesystem for OneDriveFS {
         };
 
         if let Ok(Some(item)) = self.db.get_child_by_name(&parent_drive_id, &name_str).await {
+            self.db
+                .secure_failed_source(&item.id)
+                .await
+                .map_err(|_| libc::EIO)?;
             // Skip Graph API call for local-only temp items.
             if !item.id.starts_with("_local_") {
                 if let Err(e) = self.graph.delete_item(&item.id).await {
@@ -1502,6 +1506,10 @@ impl Filesystem for OneDriveFS {
                 if dest_item.id == item.id {
                     return Ok(());
                 }
+                self.db
+                    .secure_failed_source(&dest_item.id)
+                    .await
+                    .map_err(|_| libc::EIO)?;
                 if !dest_item.id.starts_with("_local_") {
                     let _ = self.graph.delete_item(&dest_item.id).await;
                 }
@@ -1832,40 +1840,5 @@ mod xattr_reply_tests {
                 "wrong length reported for {state:?}"
             );
         }
-    }
-}
-
-/// Name used for the copy kept when a file changed in both places.
-///
-/// The timestamp keeps repeated conflicts from overwriting one another, which
-/// would defeat the point of preserving the user's version at all.
-fn conflict_copy_name(name: &str) -> String {
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem} (conflicted copy {stamp}).{ext}"),
-        _ => format!("{name} (conflicted copy {stamp})"),
-    }
-}
-
-#[cfg(test)]
-mod conflict_name_tests {
-    use super::conflict_copy_name;
-
-    #[test]
-    fn keeps_the_extension_so_the_file_still_opens() {
-        let name = conflict_copy_name("budget.ods");
-        assert!(name.starts_with("budget (conflicted copy "));
-        assert!(name.ends_with(".ods"), "got {name}");
-    }
-
-    #[test]
-    fn handles_names_without_an_extension() {
-        assert!(conflict_copy_name("NOTES").starts_with("NOTES (conflicted copy "));
-    }
-
-    #[test]
-    fn a_leading_dot_is_not_an_extension() {
-        // ".bashrc" is a name, not an empty stem with a "bashrc" extension.
-        assert!(conflict_copy_name(".bashrc").starts_with(".bashrc (conflicted copy "));
     }
 }

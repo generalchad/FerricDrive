@@ -30,6 +30,7 @@ mod delta;
 mod local;
 mod pin;
 mod recovery;
+pub(crate) use recovery::snapshot;
 mod uploads;
 pub use uploads::retry_delay;
 
@@ -367,25 +368,22 @@ impl SyncEngine {
 
     /// Files changed in both places, for a review UI.
     pub async fn conflicts(&self, limit: usize) -> Vec<(PathBuf, String)> {
-        self.db
-            .conflicted_items(limit)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|item| {
-                // The copy of the user's version kept when the upload was
-                // refused, so the UI can name it rather than leave them
-                // hunting for it.
-                let kept = self
-                    .cache_dir
-                    .as_ref()
-                    .map(|dir| dir.join(format!("conflict-{}", item.id)))
-                    .filter(|p| p.exists())
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                (item.local_path, kept)
-            })
-            .collect()
+        let mut rows = self.db.active_conflicts(limit).await.unwrap_or_default();
+        // Retain visibility of copies made before the recovery store existed.
+        if let Some(dir) = &self.cache_dir {
+            for item in self
+                .db
+                .conflicted_items(limit.saturating_sub(rows.len()))
+                .await
+                .unwrap_or_default()
+            {
+                let kept = dir.join(format!("conflict-{}", item.id));
+                if kept.is_file() {
+                    rows.push((item.local_path, kept.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        rows
     }
 
     /// Top-level folder names, for a selection UI.

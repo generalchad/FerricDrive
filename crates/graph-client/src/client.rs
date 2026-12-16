@@ -216,6 +216,16 @@ impl GraphClient {
         self.get_json(&url).await
     }
 
+    /// Refresh the revision after a conditional upload was refused.
+    pub async fn get_item(&self, id: &str) -> GraphResult<DriveItem> {
+        self.get_json(&format!(
+            "{}/me/drive/items/{}",
+            self.base_url,
+            encode_name(id)
+        ))
+        .await
+    }
+
     /// Drive metadata including the storage quota.
     pub async fn get_drive(&self) -> GraphResult<DriveInfo> {
         let url = format!("{}/me/drive", self.base_url);

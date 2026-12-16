@@ -207,9 +207,14 @@ its remote counterpart.
 ## 8. Uploads, retries, and conflicts
 
 Ordinary updates use the recorded ETag in `If-Match`. A Graph precondition
-failure is a conflict, not permission to overwrite. Conflict paths preserve a
-local copy where the active flow can do so and expose conflict state in the
-database, UI, and D-Bus.
+failure is a conflict, not permission to overwrite. FUSE and the retry worker
+save a separate private snapshot for each conflict. The stopped-upload record
+keeps the original mount path so `GetConflicts` can report it after a delta,
+cache eviction or restart. Export removes just that version from the active
+conflict list and leaves its recovery record intact. An existing remote
+item becomes a placeholder after preservation. If the competing delta has
+already passed, opening the placeholder refreshes the revision and size.
+Older conflict files in the cache remain protected.
 
 Failed FUSE uploads enter the SQLite retry queue. The daemon drains up to
 eight due entries every 15 seconds with exponential delays. After eight
@@ -218,7 +223,8 @@ it tries to save a private snapshot in `recovery/` beside the database.
 A single transaction moves the record into failure history, clears its
 session and marks the item as an error. Only then does it emit `UploadFailed`.
 A failed transaction leaves the queue intact. If the snapshot fails, cache
-cleanup and unpin protect the original source while it exists.
+cleanup and unpin protect the original source while it exists. FUSE must
+secure a snapshot before modifying or removing that source.
 
 The additive D-Bus methods `FailedUploads` and `RecoverUpload` list stopped
 uploads in pages of 50 and export a copy to a new file outside the sync

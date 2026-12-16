@@ -14,8 +14,28 @@ impl Database {
         Ok(())
     }
 
+    /// If the recovery directory was unavailable, the old cache file is
+    /// still the only copy. Retry preservation before allowing its replacement.
+    pub async fn secure_failed_source(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        let dir = self.recovery_dir.clone();
+        self.with_conn(move |conn| {
+            let source: Option<String> = conn.query_row(
+                "SELECT source_path FROM failed_uploads WHERE item_id=?1 AND snapshot IS NULL LIMIT 1",
+                [&id], |row| row.get(0)).optional()?;
+            if let Some(source) = source {
+                let name = crate::engine::snapshot(Path::new(&source),&dir)?;
+                conn.execute("UPDATE failed_uploads SET snapshot=?2
+                    WHERE item_id=?1 AND snapshot IS NULL AND source_path=?3",
+                    params![id,name,source])?;
+            }
+            Ok(())
+        }).await
+    }
+
     pub async fn begin_edit(&self, id: &str, source: &Path) -> Result<()> {
         let id = id.to_owned();
+        self.secure_failed_source(&id).await?;
         let source = source.to_str().context("invalid cache path")?.to_owned();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -158,31 +178,17 @@ impl Database {
         .await
     }
 
-    pub async fn finish_conflict(&self, entry: &PendingUpload) -> Result<()> {
-        let entry = entry.clone();
-        self.with_conn(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            if tx.execute(
-                "DELETE FROM upload_queue WHERE item_id=?1 AND next_attempt=?2 AND phase='waiting'",
-                params![entry.item_id, entry.next_attempt.to_rfc3339()],
-            )? == 1
-            {
-                tx.execute(
-                    "UPDATE items SET sync_state='conflict' WHERE id=?1",
-                    [entry.item_id],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        })
-        .await
-    }
-
     /// Only explicit unlink/replacement through the mount cancels work.
     pub async fn unlink_item(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
+            let protected: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM failed_uploads WHERE item_id=?1 AND snapshot IS NULL)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(!protected, "cache is the only recovery copy");
             tx.execute("DELETE FROM upload_queue WHERE item_id=?1", [&id])?;
             tx.execute("DELETE FROM upload_sessions WHERE item_id=?1", [&id])?;
             tx.execute("DELETE FROM local_modes WHERE item_id=?1", [&id])?;
@@ -206,7 +212,7 @@ impl Database {
                 [&id],
                 |r| r.get(0),
             )?;
-            if protected || id.starts_with("_local_") {
+            if protected || id.starts_with("_local_") || id.starts_with("conflict-") {
                 return Ok(false);
             }
             match std::fs::remove_file(path) {
@@ -214,7 +220,9 @@ impl Database {
                 other => other?,
             }
             conn.execute(
-                "UPDATE items SET is_placeholder=1, sync_state='cloud_only' WHERE id=?1",
+                "UPDATE items SET is_placeholder=1,
+                 sync_state=CASE WHEN sync_state='conflict' THEN sync_state ELSE 'cloud_only' END
+                 WHERE id=?1",
                 [id],
             )?;
             Ok(true)

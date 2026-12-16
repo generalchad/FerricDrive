@@ -89,13 +89,6 @@ and checks the checksum.
 private-key handling, verification in `install.sh`, revocation guidance, and
 workflow integration.
 
-## S. Sync safety and recovery
-
-### S4. Exercise conflict recovery end to end
-
-**Done when:** local edit plus remote edit is tested through FUSE, a preserved
-copy, D-Bus conflict reporting, and a user recovery action.
-
 ## P. Platform and product
 
 ### P1. Verify selected-folder behavior in FUSE
@@ -132,7 +125,7 @@ not a substitute.
 
 ## A. Provider and platform architecture
 
-Complete sections R, S, and P before beginning A2. A1 can run in parallel as a
+Complete sections R and P before beginning A2. A1 can run in parallel as a
 planning and contract-design exercise, but it must not turn into an
 unvalidated multi-provider rewrite.
 

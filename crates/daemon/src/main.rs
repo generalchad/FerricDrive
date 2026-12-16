@@ -316,3 +316,6 @@ fn db_path() -> PathBuf {
         .join("onedrive-linux")
         .join("sync.db")
 }
+
+#[cfg(test)]
+mod conflict_test;
