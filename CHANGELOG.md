@@ -1,0 +1,56 @@
+# Changelog
+
+Notable user-visible FerricDrive changes, newest first. The format follows
+[Keep a Changelog](https://keepachangelog.com/) and release versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Documentation
+
+- Added an engineering, architecture, planning, task, and tooling documentation
+  structure and aligned the user documentation with implemented behavior.
+
+## [0.15.0] - 2026-09-12
+
+### Added
+
+- End-to-end FUSE mount, read, write, and upload round-trip coverage.
+- Resumable large-file uploads and downloads.
+- Durable upload retry queue with exponential backoff.
+- Pin/unpin controls, cache usage, free-space actions, and conflict reporting in
+  the desktop UI and through D-Bus.
+- Graphical settings, browser/device-code authentication choices, recent
+  activity, and storage quota display.
+- Selective top-level-folder sync and exclusion patterns in Files On-Demand.
+- Dolphin synchronization-state emblems and a service menu.
+
+### Changed
+
+- Files On-Demand edits wait for a quiet period before upload, reducing races
+  with atomic saves and temporary files.
+- Cache eviction uses least-recently-used candidates while protecting pinned
+  files and unsent edits.
+- FUSE reports real cloud sizes without allocating those sizes locally.
+- Status and quota UIs use bounded/cached data instead of shipping the complete
+  item table over D-Bus or repeatedly calling Graph.
+
+### Fixed
+
+- Prevented switching to Files On-Demand from deleting existing sync-directory
+  content.
+- Prevented full-delta reconciliation from deleting local-only items with
+  queued uploads.
+- Preserved atomic-save targets, deletes during uploads, local POSIX modes,
+  and conflict copies.
+- Added upload ETag preconditions and made QuickXorHash download mismatches
+  fail.
+- Fixed local watcher handling for access events, atomic renames, and common
+  editor temporary files.
+- Enforced case-insensitive exclusions and pruned unselected OneDrive folders.
+
+## Earlier history
+
+FerricDrive evolved from OneDrive for Linux. `DEVLOG.md` retains detailed
+historical investigation notes; this changelog starts at the current
+documentation baseline.
