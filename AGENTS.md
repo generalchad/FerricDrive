@@ -30,6 +30,23 @@ service, a D-Bus control surface, a tray/flyout UI, and a command-line client.
 - Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
   and `cargo test --workspace` before calling a code change complete.
 
+## Delivery and commits
+
+- Finish each task with the smallest coherent, granular commits that preserve a
+  reviewable history. Do not combine unrelated behavior, refactors, or
+  documentation into one commit.
+- Each commit must include the tests, migrations, and directly related
+  documentation for its logical change, and must pass the applicable validation
+  gates before it is created. Documentation-only commits require the same
+  `diff --check` discipline but not Rust build gates.
+- Inspect the worktree before staging. Include only files belonging to the
+  current logical unit; never commit or revert unrelated user changes.
+- Commit completed work locally so the maintainer is left with review and push
+  only. Do not push, force-push, amend existing commits, or alter branch history
+  unless the user explicitly asks.
+- Report any validation gap or human-only acceptance step in the final response
+  and leave it visible rather than presenting the task as fully verified.
+
 ## Destructive operations
 
 Ask before deleting or overwriting data outside build output or files created
