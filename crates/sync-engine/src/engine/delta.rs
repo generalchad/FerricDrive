@@ -122,8 +122,15 @@ impl SyncEngine {
             None
         };
 
+        let Ok(protected) = self.db.queued_upload_ids().await else {
+            error!("Cannot verify pending edits, skipping delta changes");
+            return changes.into_iter().map(|item| item.id).collect();
+        };
         for item in changes {
             seen_ids.insert(item.id.clone());
+            if protected.contains(&item.id) {
+                continue;
+            }
 
             if item.is_deleted() {
                 // Flush pending batch before any mutation that reads the DB.
@@ -512,8 +519,11 @@ impl SyncEngine {
             }
         };
 
+        let Ok(protected) = self.db.queued_upload_ids().await else {
+            return;
+        };
         for db_item in all_db_items {
-            if seen_ids.contains(&db_item.id) {
+            if seen_ids.contains(&db_item.id) || protected.contains(&db_item.id) {
                 continue;
             }
             // Local-only items (created via FUSE, upload still pending) have
@@ -573,7 +583,7 @@ impl SyncEngine {
                 None => continue,
             };
 
-            if protected.contains(&name) {
+            if protected.contains(&name) || name.starts_with("_local_") {
                 continue;
             }
             // Leftover .tmp files are partial downloads, kept so an interrupted

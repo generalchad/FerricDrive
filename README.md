@@ -199,7 +199,9 @@ can exceed the nominal limit.
 
 Edits wait `upload_debounce_secs` after their last change, 900 seconds by
 default. The daemon attempts to flush waiting edits on shutdown for up to
-60 seconds; anything still unsent remains queued/cached for the next start.
+60 seconds. Closed edits still waiting at restart enter the retry queue.
+If the daemon stopped during a write, check `odctl failed-uploads` and export
+the local copy for review. It may be incomplete.
 
 ## `odctl`
 

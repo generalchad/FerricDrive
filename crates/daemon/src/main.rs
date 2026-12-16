@@ -231,7 +231,6 @@ async fn main() -> Result<()> {
         Arc::clone(&recent),
         Arc::clone(&needs_auth),
         Arc::clone(&progress),
-        pending_uploads.clone(),
     )
     .await
     {
@@ -272,13 +271,16 @@ async fn main() -> Result<()> {
             info!("Sending {waiting} edit(s) still waiting to upload…");
             pending.flush_now().await;
             if pending.wait_idle(FLUSH_TIMEOUT).await {
-                info!("All edits uploaded");
+                info!(
+                    "Finished flushing edits, {} pending",
+                    engine.pending_uploads().await
+                );
             } else {
                 // Not lost: they are in the cache and the queue, and the next
                 // start picks them up. Worth saying out loud all the same.
                 error!(
                     "Gave up waiting after {}s with {} edit(s) unsent — they are \
-                     still cached and will upload on next start",
+                     retained for recovery on next start",
                     FLUSH_TIMEOUT.as_secs(),
                     pending.count().await
                 );

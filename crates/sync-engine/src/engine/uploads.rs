@@ -30,39 +30,6 @@ pub fn retry_delay(attempts: u32) -> chrono::Duration {
 }
 
 impl SyncEngine {
-    /// Queue an upload for retry, recording why the previous attempt failed.
-    pub async fn queue_upload_retry(
-        &self,
-        item_id: &str,
-        parent_id: &str,
-        name: &str,
-        source_path: &Path,
-        attempts: u32,
-        error: &str,
-    ) {
-        let entry = PendingUpload {
-            item_id: item_id.to_string(),
-            parent_id: parent_id.to_string(),
-            name: name.to_string(),
-            source_path: source_path.to_path_buf(),
-            attempts,
-            next_attempt: Utc::now() + retry_delay(attempts),
-            last_error: Some(error.to_string()),
-        };
-        if let Err(e) = self.db.enqueue_upload(&entry).await {
-            error!("Could not queue {name} for retry: {e} — the edit may be lost");
-            return;
-        }
-        // Surface it: an item waiting to upload is not "Synced".
-        if let Err(e) = self.db.set_sync_state(item_id, &SyncState::LocalOnly).await {
-            warn!("Failed to mark {item_id} as pending upload: {e}");
-        }
-        warn!(
-            "Upload of {name} failed (attempt {attempts}), retrying in {}s: {error}",
-            retry_delay(attempts).num_seconds()
-        );
-    }
-
     /// Uploads still waiting to succeed.
     pub async fn pending_uploads(&self) -> usize {
         self.db.pending_upload_count().await.unwrap_or(0)
@@ -95,6 +62,19 @@ impl SyncEngine {
 
         for entry in due {
             let _guard = self.item_lock(&entry.item_id).lock_owned().await;
+            match self.db.retry_phase(&entry).await {
+                Ok(Some(phase)) if phase == "interrupted" => {
+                    self.stop_upload(
+                        &entry,
+                        entry.attempts,
+                        "Interrupted before close, check for incomplete content".into(),
+                    )
+                    .await;
+                    continue;
+                }
+                Ok(Some(phase)) if phase == "retry" => (),
+                _ => continue,
+            }
             if !tokio::fs::symlink_metadata(&entry.source_path)
                 .await
                 .is_ok_and(|m| m.is_file())
@@ -108,14 +88,37 @@ impl SyncEngine {
                 continue;
             }
 
-            match self.upload_resumable(&entry).await {
-                Ok(updated) => {
-                    if let Err(e) = self.db.dequeue_upload(&entry.item_id).await {
-                        warn!("Upload of {} succeeded but dequeue failed: {e}", entry.name);
-                    }
-                    self.mark_uploaded(&entry, updated).await;
-                    info!("Queued upload of {} succeeded", entry.name);
+            let item = match self.db.get_item_by_id(&entry.item_id).await {
+                Ok(Some(item)) => item,
+                Ok(None) => {
+                    self.stop_upload(&entry, entry.attempts, "Upload target unavailable".into())
+                        .await;
+                    continue;
                 }
+                Err(e) => {
+                    warn!("Cannot check queued upload: {e}");
+                    continue;
+                }
+            };
+            if !self.is_selected(&item.local_path)
+                || self.is_excluded(&item.local_path)
+                || (!item.id.starts_with("_local_") && item.etag.is_none())
+            {
+                self.stop_upload(
+                    &entry,
+                    entry.attempts,
+                    "Upload target excluded or missing revision".into(),
+                )
+                .await;
+                continue;
+            }
+            if item.name != entry.name || item.parent_id.as_deref() != Some(&entry.parent_id) {
+                self.stop_upload(&entry, entry.attempts, "Upload target changed".into())
+                    .await;
+                continue;
+            }
+            match self.upload_resumable(&entry, item.etag.as_deref()).await {
+                Ok(updated) => self.mark_uploaded(&entry, updated).await,
                 Err(e) => {
                     let attempts = entry.attempts.saturating_add(1);
                     // Graph errors can contain response bodies and session URLs.
@@ -131,15 +134,13 @@ impl SyncEngine {
                     if attempts >= MAX_ATTEMPTS || matches!(e, GraphError::Conflict) {
                         self.stop_upload(&entry, attempts, reason).await;
                     } else {
-                        self.queue_upload_retry(
-                            &entry.item_id,
-                            &entry.parent_id,
-                            &entry.name,
-                            &entry.source_path,
-                            attempts,
-                            &reason,
-                        )
-                        .await;
+                        if let Err(e) = self
+                            .db
+                            .retry_edit(&entry, retry_delay(attempts), reason)
+                            .await
+                        {
+                            error!("Could not defer upload: {e}");
+                        }
                     }
                 }
             }
@@ -152,7 +153,11 @@ impl SyncEngine {
     /// session, a transfer interrupted at 90% starts again from zero on the
     /// next attempt — and with backoff up to eight attempts, a big file on a
     /// poor connection can resend itself many times over and still fail.
-    async fn upload_resumable(&self, entry: &PendingUpload) -> Result<DriveItem, GraphError> {
+    async fn upload_resumable(
+        &self,
+        entry: &PendingUpload,
+        etag: Option<&str>,
+    ) -> Result<DriveItem, GraphError> {
         let size = std::fs::metadata(&entry.source_path)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -160,7 +165,7 @@ impl SyncEngine {
         if size <= GraphClient::large_file_threshold() {
             return self
                 .graph
-                .upload_file(&entry.parent_id, &entry.name, &entry.source_path)
+                .upload_edit(&entry.parent_id, &entry.name, &entry.source_path, etag)
                 .await;
         }
 
@@ -191,7 +196,7 @@ impl SyncEngine {
 
         let session = self
             .graph
-            .get_upload_session(&entry.parent_id, &entry.name, size, None)
+            .edit_session(&entry.parent_id, &entry.name, etag)
             .await?;
         // Stored before the first byte goes out, so an interruption at any
         // point still leaves something to resume from.
@@ -232,9 +237,20 @@ impl SyncEngine {
         item.is_placeholder = false;
         item.sync_state = SyncState::Synced;
         let path = item.local_path.clone();
-        if let Err(e) = self.db.upsert_item(&item).await {
-            error!("Failed to record uploaded item {}: {e}", entry.name);
-            return;
+        item.id = updated.id;
+        match self.db.finish_edit(entry, &item).await {
+            Ok(true) => (),
+            Ok(false) => return,
+            Err(e) => {
+                error!("Failed to record uploaded item: {e}");
+                return;
+            }
+        }
+        if entry.item_id != item.id {
+            let dest = entry.source_path.with_file_name(&item.id);
+            if std::fs::hard_link(&entry.source_path, dest).is_ok() {
+                let _ = std::fs::remove_file(&entry.source_path);
+            }
         }
         let _ = self.event_tx.send(SyncEvent::ItemStateChanged {
             path,

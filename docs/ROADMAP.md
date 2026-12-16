@@ -101,10 +101,12 @@ repository-name cleanup and artifact smoke tests remain.
 ### M6 - Long-running reliability and recovery
 
 SQLite schema versioning, legacy migration fixtures, rollback tests and a
-newer-version guard are in place. Remaining work includes
+newer-version guard are in place. FUSE edits survive the quiet period and
+shutdown timeout in SQLite. Process restart tests cover closed and interrupted
+edits, and a mount test exercises shutdown flush. Remaining work includes
 
 - recovery commands for conflict and stale mount states;
-- bounded, restart-safe pending-edit indexing;
+- large-backlog tests for pending edits;
 - large-drive and offline/reconnect stress coverage;
 - documented database and token recovery procedures.
 
@@ -213,8 +215,7 @@ is used to make a Linux parity claim.
 
 ## 6. Recommended execution order
 
-1. Exercise conflict recovery, shutdown, restart, and stale-mount behavior
-   end to end (S4/S5/P2).
+1. Exercise conflict recovery and stale-mount behavior end to end (S4/P2).
 2. Correct installer provenance, smoke-test artifacts and sign releases
    (R1/R3/R4).
 3. Build the OneDrive parity matrix and finish sustained real-account

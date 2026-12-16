@@ -96,11 +96,6 @@ workflow integration.
 **Done when:** local edit plus remote edit is tested through FUSE, a preserved
 copy, D-Bus conflict reporting, and a user recovery action.
 
-### S5. Validate shutdown with unsent edits
-
-**Done when:** a test covers successful flush, timeout, process restart, and
-queue recovery without losing the only cache copy.
-
 ## P. Platform and product
 
 ### P1. Verify selected-folder behavior in FUSE

@@ -252,13 +252,12 @@ async fn edit_through_the_mount_reaches_onedrive() {
         mountpoint.clone(),
         cache_dir.clone(),
         config.excluded_patterns.clone(),
-        // No debounce: these tests assert on what reaches OneDrive, and the
-        // debounce is covered by its own tests in `pending`.
-        Duration::ZERO,
+        Duration::from_secs(900),
     )
     .await
     .expect("build filesystem");
 
+    let pending = fs.pending_uploads();
     let mount_handle = match fuse3::raw::Session::new(fuse3::MountOptions::default())
         .mount_with_unprivileged(fs, &mountpoint)
         .await
@@ -311,6 +310,17 @@ async fn edit_through_the_mount_reaches_onedrive() {
     // Unmount before asserting, so a failed assertion cannot leave a mount
     // behind that hangs anything walking the temp directory.
     let upload = if result.is_ok() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pending.count().await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("release scheduled the edit");
+        assert_eq!(engine.free_up_space().await, 0);
+        pending.flush_now().await;
+        assert!(pending.wait_idle(Duration::from_secs(15)).await);
+        assert_eq!(engine.pending_uploads().await, 0);
         Some(await_upload(&server, Duration::from_secs(15)).await)
     } else {
         None
@@ -1216,4 +1226,196 @@ async fn a_short_download_is_refused_rather_than_served_truncated() {
 
     let _ = mount_handle.unmount().await;
     result.expect("assertions ran on the mount");
+}
+
+// Exercise the actual FUSE callbacks even on runners without a kernel mount.
+// A separate process owns the first SQLite connection and all upload tasks.
+async fn edit_fixture(
+    root: &Path,
+    server: &MockServer,
+) -> (Arc<Database>, Arc<SyncEngine>, vfs::OneDriveFS) {
+    let mount = root.join("mount");
+    std::fs::create_dir_all(&mount).unwrap();
+    let db = Arc::new(Database::open(&root.join("items.db")).unwrap());
+    let graph = test_graph(&server.uri(), root);
+    let auth = Arc::new(AuthManager::for_tests(
+        TokenSet {
+            access_token: "test".into(),
+            refresh_token: None,
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        },
+        root.join("auth.json"),
+    ));
+    let cache = root.join("cache");
+    let engine = Arc::new(
+        SyncEngine::new(
+            Arc::new(test_config(&mount)),
+            db.clone(),
+            graph.clone(),
+            auth,
+            Some(cache.clone()),
+        )
+        .0,
+    );
+    let fs = vfs::OneDriveFS::new(
+        db.clone(),
+        graph,
+        mount,
+        cache,
+        vec![],
+        Duration::from_secs(900),
+    )
+    .await
+    .unwrap();
+    (db, engine, fs)
+}
+
+async fn write_existing(fs: &vfs::OneDriveFS, close: bool) {
+    use fuse3::raw::{Filesystem, Request};
+    let req = Request::default();
+    let ino = fs
+        .lookup(req, 1, "hello.txt".as_ref())
+        .await
+        .unwrap()
+        .attr
+        .ino;
+    let fh = fs.open(req, ino, libc::O_RDWR as u32).await.unwrap().fh;
+    fs.write(req, ino, fh, 0, WRITTEN_CONTENT, 0, 0)
+        .await
+        .unwrap();
+    if close {
+        fs.release(req, ino, fh, 0, 0, false).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shutdown_recovers_closed_edits_and_preserves_incomplete_writes() {
+    if let Some(root) = std::env::var_os("FERRIC_EDIT_CHILD") {
+        let root = Path::new(&root);
+        let mode = std::env::var("FERRIC_EDIT_MODE").unwrap();
+        let server = mock_graph().await;
+        let (db, engine, fs) = edit_fixture(root, &server).await;
+        engine.sync_once().await.unwrap();
+        write_existing(&fs, mode != "open").await;
+        assert_eq!(engine.pending_uploads().await, 1);
+        assert!(db.due_uploads(8).await.unwrap().is_empty());
+        engine
+            .unpin_item(&root.join("mount/hello.txt"))
+            .await
+            .unwrap();
+        assert_eq!(engine.free_up_space().await, 0);
+        engine.cleanup_cache().await;
+        assert_eq!(
+            std::fs::read(root.join("cache/file1")).unwrap(),
+            WRITTEN_CONTENT
+        );
+        let pending = fs.pending_uploads();
+        if mode == "timeout" {
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(120)))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            pending.flush_now().await;
+            await_upload(&server, Duration::from_secs(5)).await;
+            assert!(!pending.wait_idle(Duration::ZERO).await);
+        }
+        // No Rust destructors, graceful unmount, or runtime cleanup.
+        std::process::exit(42);
+    }
+    for mode in ["open", "waiting", "timeout"] {
+        let root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shutdown_recovers_closed_edits_and_preserves_incomplete_writes",
+                "--nocapture",
+            ])
+            .env("FERRIC_EDIT_CHILD", root.path())
+            .env("FERRIC_EDIT_MODE", mode)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42), "{mode}");
+        let server = mock_graph().await;
+        let (db, engine, _) = edit_fixture(root.path(), &server).await;
+        engine.pause().await;
+        engine.clone().start().await.unwrap();
+        assert_eq!(engine.pending_uploads().await, 1);
+        engine.drain_upload_queue().await;
+        engine.drain_upload_queue().await;
+        assert_eq!(engine.pending_uploads().await, 0);
+        let requests = server.received_requests().await.unwrap();
+        if mode == "open" {
+            assert!(requests.is_empty());
+            let failed = engine.failed_uploads(0).await.unwrap();
+            assert_eq!(failed.len(), 1);
+            let copy = root.path().join("export");
+            engine
+                .recover_upload(failed[0].0, copy.clone())
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(copy).unwrap(), WRITTEN_CONTENT);
+        } else {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].body, WRITTEN_CONTENT);
+            assert_eq!(requests[0].headers["if-match"], ETAG);
+            assert_eq!(
+                db.get_item_by_id("file1")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .etag
+                    .as_deref(),
+                Some("etag-2")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_flushes_renamed_edits_and_does_not_replay_unlinked_files() {
+    use fuse3::raw::{Filesystem, Request};
+    let root = tempfile::tempdir().unwrap();
+    let server = mock_graph().await;
+    let (db, engine, fs) = edit_fixture(root.path(), &server).await;
+    engine.sync_once().await.unwrap();
+    let req = Request::default();
+    for name in ["draft", "discard"] {
+        let opened = fs.create(req, 1, name.as_ref(), 0, 0).await.unwrap();
+        fs.write(req, opened.attr.ino, opened.fh, 0, NEW_CONTENT, 0, 0)
+            .await
+            .unwrap();
+        fs.release(req, opened.attr.ino, opened.fh, 0, 0, false)
+            .await
+            .unwrap();
+    }
+    fs.unlink(req, 1, "discard".as_ref()).await.unwrap();
+    fs.rename(req, 1, "draft".as_ref(), 1, "final".as_ref())
+        .await
+        .unwrap();
+    assert_eq!(engine.pending_uploads().await, 1);
+    Mock::given(method("PUT"))
+        .and(path("/me/drive/items/root:/final:/content"))
+        .and(wiremock::matchers::header("if-none-match", "*"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({"id":"real","name":"final","eTag":"v1"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let pending = fs.pending_uploads();
+    pending.flush_now().await;
+    assert!(pending.wait_idle(Duration::from_secs(5)).await);
+    assert_eq!(engine.pending_uploads().await, 0);
+    assert_eq!(
+        db.get_item_by_id("real").await.unwrap().unwrap().name,
+        "final"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("cache/real")).unwrap(),
+        NEW_CONTENT
+    );
 }

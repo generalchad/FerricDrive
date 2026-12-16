@@ -19,6 +19,12 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 - Sync database upgrades now roll back on failure. FerricDrive refuses to
   open a newer schema and asks for a compatible build.
 
+### Fixed
+
+- Files On-Demand protects pending edits from cache cleanup and retries
+  closed edits after a restart. Interrupted writes are available for review
+  through `odctl failed-uploads`.
+
 ### Documentation
 
 - Added an engineering, architecture, planning, task, and tooling documentation

@@ -166,10 +166,14 @@ Reading a cloud-only file hydrates it before the VFS answers the operation.
 The operation returns an error rather than partial or incorrectly sized content
 when hydration cannot complete.
 
-FUSE writes to cache-backed handles. A close schedules an upload after the
-configured quiet period (900 seconds by default). Shutdown flushes waiting
-edits and waits up to 60 seconds. Any upload still unsent remains queued or
-cached for the next start.
+FUSE records a pending edit in SQLite before writing the cache. The last
+dirty handle's close starts a quiet period (900 seconds by default).
+The in-memory timer and the retry worker share one durable queue entry.
+Shutdown flushes timers and waits up to 60 seconds. On restart, closed
+edits enter bounded retry with the original revision precondition. An
+interrupted open write may be incomplete, so the worker preserves it for
+manual export through `odctl recover-upload`. Queue entries created by
+older versions remain retries after migration.
 
 Pinning is asynchronous: a D-Bus call queues work. A folder pin downloads all
 applicable descendants and marks them protected from eviction. Unpinning

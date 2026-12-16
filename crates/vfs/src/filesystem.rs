@@ -12,7 +12,7 @@ use fuse3::{
 use futures::stream;
 use graph_client::GraphClient;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     ffi::OsStr,
     os::unix::fs::{FileExt, MetadataExt},
     sync::{
@@ -79,7 +79,7 @@ pub struct OneDriveFS {
     /// file handle → open cache file (pread/pwrite — no full-file RAM load)
     open_files: RwLock<BTreeMap<u64, std::fs::File>>,
     /// file handles that have had write() called — uploaded on release()
-    dirty_fhs: RwLock<HashSet<u64>>,
+    dirty_fhs: RwLock<HashMap<u64, String>>,
     /// Names never uploaded — editor lock files, temporary artefacts and the
     /// like. In on-demand mode the local watcher does not run, so this is the
     /// only place the exclusions are enforced on the way out.
@@ -151,7 +151,7 @@ impl OneDriveFS {
             inodes: Arc::new(RwLock::new(BTreeMap::new())),
             id_to_inode: Arc::new(RwLock::new(BTreeMap::new())),
             open_files: RwLock::new(BTreeMap::new()),
-            dirty_fhs: RwLock::new(HashSet::new()),
+            dirty_fhs: RwLock::new(HashMap::new()),
             excluded_patterns,
             folder_state_cache: RwLock::new(HashMap::new()),
             modes: Arc::new(std::sync::RwLock::new(modes)),
@@ -172,6 +172,25 @@ impl OneDriveFS {
     /// consumes it — the daemon needs this to flush on shutdown.
     pub fn pending_uploads(&self) -> Arc<crate::pending::PendingUploads> {
         Arc::clone(&self.pending)
+    }
+
+    async fn mark_dirty(&self, inode: u64, fh: u64) -> FuseResult<()> {
+        let mut handles = self.dirty_fhs.write().await;
+        if handles.contains_key(&fh) {
+            return Ok(());
+        }
+        let item = self.resolve_item(inode).await.ok_or(libc::ENOENT)?;
+        if !sync_engine::is_excluded_name(&item.name, &self.excluded_patterns) {
+            self.db
+                .begin_edit(&item.id, &self.cache_dir.join(&item.id))
+                .await
+                .map_err(|e| {
+                    error!("Cannot protect local edit: {e}");
+                    libc::EIO
+                })?;
+        }
+        handles.insert(fh, item.id);
+        Ok(())
     }
 
     fn next_fh(&self) -> u64 {
@@ -583,8 +602,10 @@ impl Filesystem for OneDriveFS {
             let item_id = item_id.ok_or(libc::ENOENT)?;
             let cache_path = self.cache_dir.join(&item_id);
 
-            // Truncate the cache file.
+            // Path-based truncate has no later release notification.
             if cache_path.exists() {
+                let handle = fh.unwrap_or_else(|| self.next_fh());
+                self.mark_dirty(inode, handle).await?;
                 let file = std::fs::OpenOptions::new()
                     .write(true)
                     .open(&cache_path)
@@ -596,11 +617,9 @@ impl Filesystem for OneDriveFS {
                     error!("truncate set_len {cache_path:?}: {e}");
                     libc::EIO
                 })?;
-            }
-
-            // Mark the fh dirty so release() uploads the truncated file.
-            if let Some(fh) = fh {
-                self.dirty_fhs.write().await.insert(fh);
+                if fh.is_none() {
+                    self.release(_req, inode, handle, 0, 0, false).await?;
+                }
             }
 
             // Return updated attrs with new size.
@@ -979,17 +998,17 @@ impl Filesystem for OneDriveFS {
             data.len()
         );
 
+        self.mark_dirty(inode, fh).await?;
         // pwrite directly into the open cache file — no in-memory copy.
         {
             let files = self.open_files.read().await;
             let file = files.get(&fh).ok_or(libc::EBADF)?;
-            file.write_at(data, offset).map_err(|e| {
+            file.write_all_at(data, offset).map_err(|e| {
                 error!("pwrite fh={fh} offset={offset}: {e}");
                 libc::EIO
             })?;
         }
 
-        self.dirty_fhs.write().await.insert(fh);
         Ok(ReplyWrite {
             written: data.len() as u32,
         })
@@ -998,385 +1017,271 @@ impl Filesystem for OneDriveFS {
     async fn release(
         &self,
         _req: Request,
-        inode: u64,
+        _inode: u64,
         fh: u64,
         _flags: u32,
         _lock_owner: u64,
         _flush: bool,
     ) -> FuseResult<()> {
-        // Drop the file handle — file descriptor closes here.
         self.open_files.write().await.remove(&fh);
-        let dirty = self.dirty_fhs.write().await.remove(&fh);
+        let mut dirty = self.dirty_fhs.write().await;
+        let Some(id) = dirty.remove(&fh) else {
+            return Ok(());
+        };
+        if dirty.values().any(|other| other == &id) {
+            return Ok(());
+        }
+        if !self.db.close_edit(&id).await.map_err(|e| {
+            error!("Cannot close local edit for upload: {e}");
+            libc::EIO
+        })? {
+            // Excluded or explicitly unlinked while still open.
+            return Ok(());
+        }
+        drop(dirty);
+        let cache_path = self.cache_dir.join(&id);
+        let exclusions = self.excluded_patterns.clone();
+        let graph = Arc::clone(&self.graph);
+        let db = Arc::clone(&self.db);
+        // Needed to adopt the real OneDrive ID once the upload of a
+        // locally created file returns one — see below.
+        let cache_dir = self.cache_dir.clone();
+        let inodes = Arc::clone(&self.inodes);
+        let modes = Arc::clone(&self.modes);
+        let id_to_inode = Arc::clone(&self.id_to_inode);
+        let pending = Arc::clone(&self.pending);
 
-        if dirty {
-            let item_id = {
-                let map = self.inodes.read().await;
-                map.get(&inode).map(|e| e.item_id.clone())
+        // Wait for the file to go quiet first. An atomic save closes
+        // a temp file it is about to rename away; a scratch file may
+        // be deleted seconds later; an editor may save ten times in
+        // a minute. Uploading on close made all three race their own
+        // upload. Waiting means the upload sees the settled result.
+        let waiter_id = id.clone();
+        let scheduled = pending.schedule(&waiter_id, self.upload_debounce).await;
+        // release() is asynchronous with respect to close(), so an
+        // unlink of this file can land between the row check above
+        // and the schedule above. It would cancel an entry that did
+        // not exist yet, and this one would then sit out the whole
+        // window for a file that is gone — never uploading, since it
+        // re-reads the row first, but counting as unsent the whole
+        // time. Re-check now that the entry is in.
+        if self
+            .db
+            .get_item_by_id(&waiter_id)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            pending.cancel(&waiter_id).await;
+            return Ok(());
+        }
+        if !scheduled {
+            // Already waiting — that call just pushed its deadline
+            // out, and the existing waiter will upload the newer
+            // content from the same cache file.
+            return Ok(());
+        }
+
+        // Upload in background — release() must return immediately so
+        // the kernel doesn't block the calling process (e.g. Dolphin).
+        tokio::spawn(async move {
+            if !pending.wait_until_due(&waiter_id).await {
+                debug!("upload of {waiter_id} cancelled while waiting");
+                return;
+            }
+            let _in_flight = pending.begin_upload(&waiter_id).await;
+
+            let Ok(Some(entry)) = db.waiting_edit(&waiter_id).await else {
+                return;
             };
-
-            if let Some(id) = item_id {
-                if let Ok(Some(item)) = self.db.get_item_by_id(&id).await {
-                    // Excluded names are written and read locally as normal;
-                    // they simply never leave the machine.
-                    if sync_engine::is_excluded_name(&item.name, &self.excluded_patterns) {
-                        debug!("Not uploading excluded file: {}", item.name);
-                        return Ok(());
-                    }
-                    let cache_path = self.cache_dir.join(&id);
-                    let graph = Arc::clone(&self.graph);
-                    let db = Arc::clone(&self.db);
-                    // Needed to adopt the real OneDrive ID once the upload of a
-                    // locally created file returns one — see below.
-                    let cache_dir = self.cache_dir.clone();
-                    let inodes = Arc::clone(&self.inodes);
-                    let modes = Arc::clone(&self.modes);
-                    let id_to_inode = Arc::clone(&self.id_to_inode);
-                    let pending = Arc::clone(&self.pending);
-
-                    // Wait for the file to go quiet first. An atomic save closes
-                    // a temp file it is about to rename away; a scratch file may
-                    // be deleted seconds later; an editor may save ten times in
-                    // a minute. Uploading on close made all three race their own
-                    // upload. Waiting means the upload sees the settled result.
-                    let waiter_id = id.clone();
-                    let scheduled = pending.schedule(&waiter_id, self.upload_debounce).await;
-                    // release() is asynchronous with respect to close(), so an
-                    // unlink of this file can land between the row check above
-                    // and the schedule above. It would cancel an entry that did
-                    // not exist yet, and this one would then sit out the whole
-                    // window for a file that is gone — never uploading, since it
-                    // re-reads the row first, but counting as unsent the whole
-                    // time. Re-check now that the entry is in.
-                    if self
-                        .db
-                        .get_item_by_id(&waiter_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_none()
-                    {
-                        pending.cancel(&waiter_id).await;
-                        return Ok(());
-                    }
-                    if !scheduled {
-                        // Already waiting — that call just pushed its deadline
-                        // out, and the existing waiter will upload the newer
-                        // content from the same cache file.
-                        return Ok(());
-                    }
-
-                    // Upload in background — release() must return immediately so
-                    // the kernel doesn't block the calling process (e.g. Dolphin).
-                    tokio::spawn(async move {
-                        if !pending.wait_until_due(&waiter_id).await {
-                            debug!("upload of {waiter_id} cancelled while waiting");
-                            return;
-                        }
-                        let _in_flight = pending.begin_upload(&waiter_id).await;
-
-                        // Re-read: the file has had the whole quiet period to be
-                        // renamed, and the name is what the upload is addressed by.
-                        let item = match db.get_item_by_id(&waiter_id).await {
+            let Ok(Some(item)) = db.get_item_by_id(&waiter_id).await else {
+                return;
+            };
+            if sync_engine::is_excluded_name(&item.name, &exclusions) {
+                let _ = db
+                    .retry_edit(&entry, chrono::Duration::zero(), "Upload excluded".into())
+                    .await;
+                return;
+            }
+            if let Some(parent_id) = item.parent_id.clone() {
+                // If-Match on the ETag we last synced. Without it an
+                // upload is last-writer-wins: a file changed on
+                // OneDrive since we downloaded it would be silently
+                // overwritten, and the other change lost.
+                let expected_etag = item.etag.clone();
+                match graph
+                    .upload_edit(
+                        &parent_id,
+                        &item.name,
+                        &cache_path,
+                        expected_etag.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(updated) => {
+                        let new_size = updated.size.unwrap_or_else(|| {
+                            std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0)
+                        });
+                        // Re-read from DB to get current name/local_path — a
+                        // concurrent rename() may have changed them while we
+                        // were uploading. Without this, we'd overwrite the
+                        // renamed entry with the stale pre-rename name.
+                        let current = match db.get_item_by_id(&item.id).await {
                             Ok(Some(current)) => current,
-                            _ => {
-                                debug!("{waiter_id} no longer exists — nothing to upload");
+                            // No row: the file was deleted through the
+                            // mount while this upload was in flight.
+                            //
+                            // The delete is the newer intent and has to
+                            // win. Falling back to our own stale copy
+                            // and upserting it — which is what this used
+                            // to do — put the file back, and the upload
+                            // had just created it on OneDrive too, so it
+                            // came back with its content. Deleting a file
+                            // within a few seconds of writing it simply
+                            // did not take.
+                            //
+                            // unlink() could not have prevented this: for
+                            // a `_local_*` item there was nothing on
+                            // OneDrive to delete at the time it ran. The
+                            // remote copy only exists once we get here,
+                            // so removing it is our job.
+                            Ok(None) => {
+                                info!(
+                                    "{} was deleted while its upload was in \
+                                                 flight — removing the copy the upload \
+                                                 just created",
+                                    item.name
+                                );
+                                if let Err(e) = graph.delete_item(&updated.id).await {
+                                    error!(
+                                        "could not remove {} from OneDrive after \
+                                                     it was deleted locally: {e} — it will \
+                                                     come back on the next delta",
+                                        item.name
+                                    );
+                                }
+                                let _ = std::fs::remove_file(&cache_path);
+                                return;
+                            }
+                            Err(e) => {
+                                error!("could not re-read {} after upload: {e}", item.name);
                                 return;
                             }
                         };
-                        if let Some(parent_id) = item.parent_id.clone() {
-                            // If-Match on the ETag we last synced. Without it an
-                            // upload is last-writer-wins: a file changed on
-                            // OneDrive since we downloaded it would be silently
-                            // overwritten, and the other change lost.
-                            let expected_etag = item.etag.clone();
-                            match graph
-                                .upload_file_if_match(
-                                    &parent_id,
-                                    &item.name,
-                                    &cache_path,
-                                    expected_etag.as_deref(),
-                                )
-                                .await
-                            {
-                                Ok(updated) => {
-                                    let new_size = updated.size.unwrap_or_else(|| {
-                                        std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0)
-                                    });
-                                    // Re-read from DB to get current name/local_path — a
-                                    // concurrent rename() may have changed them while we
-                                    // were uploading. Without this, we'd overwrite the
-                                    // renamed entry with the stale pre-rename name.
-                                    let current = match db.get_item_by_id(&item.id).await {
-                                        Ok(Some(current)) => current,
-                                        // No row: the file was deleted through the
-                                        // mount while this upload was in flight.
-                                        //
-                                        // The delete is the newer intent and has to
-                                        // win. Falling back to our own stale copy
-                                        // and upserting it — which is what this used
-                                        // to do — put the file back, and the upload
-                                        // had just created it on OneDrive too, so it
-                                        // came back with its content. Deleting a file
-                                        // within a few seconds of writing it simply
-                                        // did not take.
-                                        //
-                                        // unlink() could not have prevented this: for
-                                        // a `_local_*` item there was nothing on
-                                        // OneDrive to delete at the time it ran. The
-                                        // remote copy only exists once we get here,
-                                        // so removing it is our job.
-                                        Ok(None) => {
-                                            info!(
-                                                "{} was deleted while its upload was in \
-                                                 flight — removing the copy the upload \
-                                                 just created",
-                                                item.name
-                                            );
-                                            if let Err(e) = graph.delete_item(&updated.id).await {
-                                                error!(
-                                                    "could not remove {} from OneDrive after \
-                                                     it was deleted locally: {e} — it will \
-                                                     come back on the next delta",
-                                                    item.name
-                                                );
-                                            }
-                                            let _ = std::fs::remove_file(&cache_path);
-                                            return;
-                                        }
-                                        Err(e) => {
-                                            error!(
-                                                "could not re-read {} after upload: {e}",
-                                                item.name
-                                            );
-                                            return;
-                                        }
-                                    };
-                                    // An atomic save writes a temp file, then
-                                    // renames it over the target — and the rename
-                                    // usually lands while this upload is still in
-                                    // flight. The upload used the name the file had
-                                    // when it started, so OneDrive now holds it under
-                                    // the temp name. The next delta then drags that
-                                    // name back down over the local one: the target
-                                    // vanishes and the temp name reappears, holding
-                                    // the content. That is every editor that saves
-                                    // atomically — vim, VS Code, most build tools.
-                                    //
-                                    // The row already carries the name the file ended
-                                    // up with, so correct the remote to match.
-                                    let mut updated = updated;
-                                    if current.name != item.name
-                                        || current.parent_id != item.parent_id
-                                    {
-                                        if let Some(parent) = current.parent_id.clone() {
-                                            info!(
-                                                "{} was renamed to {} while uploading — \
+                        // An atomic save writes a temp file, then
+                        // renames it over the target — and the rename
+                        // usually lands while this upload is still in
+                        // flight. The upload used the name the file had
+                        // when it started, so OneDrive now holds it under
+                        // the temp name. The next delta then drags that
+                        // name back down over the local one: the target
+                        // vanishes and the temp name reappears, holding
+                        // the content. That is every editor that saves
+                        // atomically — vim, VS Code, most build tools.
+                        //
+                        // The row already carries the name the file ended
+                        // up with, so correct the remote to match.
+                        let mut updated = updated;
+                        if current.name != item.name || current.parent_id != item.parent_id {
+                            if let Some(parent) = current.parent_id.clone() {
+                                info!(
+                                    "{} was renamed to {} while uploading — \
                                                  moving it on OneDrive to match",
-                                                item.name, current.name
-                                            );
-                                            match graph
-                                                .move_item(&updated.id, &parent, &current.name)
-                                                .await
-                                            {
-                                                Ok(moved) => updated = moved,
-                                                Err(e) => error!(
-                                                    "could not rename {} to {} on OneDrive: \
+                                    item.name, current.name
+                                );
+                                match graph.move_item(&updated.id, &parent, &current.name).await {
+                                    Ok(moved) => updated = moved,
+                                    Err(e) => error!(
+                                        "could not rename {} to {} on OneDrive: \
                                                      {e} — the next delta will rename the \
                                                      local file back",
-                                                    item.name, current.name
-                                                ),
-                                            }
-                                        }
-                                    }
-
-                                    let mut updated_item = current;
-                                    updated_item.size = new_size;
-                                    updated_item.etag = updated.e_tag;
-                                    updated_item.ctag = updated.c_tag;
-                                    updated_item.modified_at = updated.last_modified_date_time;
-                                    updated_item.is_placeholder = false;
-                                    updated_item.sync_state = SyncState::Synced;
-
-                                    // Adopt the real OneDrive ID.
-                                    //
-                                    // A file created through the mount gets a
-                                    // temporary `_local_*` ID so it is usable
-                                    // before the upload finishes. The upload
-                                    // returns the ID OneDrive actually gave it,
-                                    // and keeping the temporary one instead left
-                                    // a row that owns the path under an ID Graph
-                                    // has never heard of. Every later delta then
-                                    // collided with it on `local_path` — which
-                                    // used to roll back the entire delta batch,
-                                    // so one created file could stop sync dead.
-                                    let old_id =
-                                        std::mem::replace(&mut updated_item.id, updated.id.clone());
-                                    let adopted = old_id != updated_item.id;
-                                    if adopted {
-                                        // The row moves to the new ID *before* the
-                                        // cache file does.
-                                        //
-                                        // Renaming first left a window where the
-                                        // row still said `_local_*` and its cache
-                                        // file was already gone — which a read
-                                        // landing there treats as a file with no
-                                        // content anywhere, and drops the row for.
-                                        // A file could vanish moments after being
-                                        // written, purely because it happened to be
-                                        // uploading at the time.
-                                        //
-                                        // Moving the row first makes the window
-                                        // harmless: the ID is real, so a read
-                                        // inside it fetches from OneDrive, which
-                                        // now holds the content.
-                                        // Both halves of the swap under the
-                                        // inode lock, which resolve_item holds
-                                        // across its query — so no read can land
-                                        // between the row moving and the inode
-                                        // following it.
-                                        {
-                                            let mut entries = inodes.write().await;
-                                            // Re-read once more, inside the lock.
-                                            // The earlier read was before a network
-                                            // call; a rename landing since then
-                                            // would otherwise be overwritten by the
-                                            // name this upload started with, and
-                                            // the saved file would look missing
-                                            // until the next delta.
-                                            if let Ok(Some(latest)) =
-                                                db.get_item_by_id(&old_id).await
-                                            {
-                                                updated_item.name = latest.name;
-                                                updated_item.local_path = latest.local_path;
-                                                updated_item.parent_id = latest.parent_id;
-                                            }
-                                            if let Err(e) = db.upsert_item(&updated_item).await {
-                                                error!("Failed to adopt the real ID: {e}");
-                                            }
-                                            let mut ids = id_to_inode.write().await;
-                                            if let Some(ino) = ids.remove(&old_id) {
-                                                ids.insert(updated_item.id.clone(), ino);
-                                                if let Some(entry) = entries.get_mut(&ino) {
-                                                    entry.item_id = updated_item.id.clone();
-                                                }
-                                            }
-                                        }
-                                        // The cache file is named after the ID, so
-                                        // it has to move with it or the next open()
-                                        // re-fetches content we already have.
-                                        let new_cache = cache_dir.join(&updated_item.id);
-                                        if let Err(e) = std::fs::rename(&cache_path, &new_cache) {
-                                            error!(
-                                                "adopting {} -> {}: could not move the cached \
-                                                 copy: {e}",
-                                                old_id, updated_item.id
-                                            );
-                                        }
-                                    }
-
-                                    // The mode moves with the identity, like the
-                                    // cache file just did. It is keyed by item ID,
-                                    // and adoption changes that ID -- so without
-                                    // this the mode is orphaned under a `_local_*`
-                                    // key nothing will ever ask about again, and a
-                                    // `chmod +x` made before the upload finished
-                                    // quietly stops applying.
-                                    if adopted {
-                                        let carried = modes.write().ok().and_then(|mut m| {
-                                            m.remove(&old_id).inspect(|mode| {
-                                                m.insert(updated_item.id.clone(), *mode);
-                                            })
-                                        });
-                                        if let Some(mode) = carried {
-                                            if let Err(e) =
-                                                db.set_mode(&updated_item.id, mode).await
-                                            {
-                                                warn!(
-                                                    "could not carry mode {mode:o} from \
-                                                     {old_id} to {}: {e}",
-                                                    updated_item.id
-                                                );
-                                            }
-                                        }
-                                    }
-
-                                    // Already written above when adopting a new ID.
-                                    if !adopted {
-                                        if let Err(e) = db.upsert_item(&updated_item).await {
-                                            error!("Failed to upsert item after upload: {e}");
-                                        }
-                                    }
-                                    info!(
-                                        "upload complete: {} ({} bytes)",
-                                        updated_item.name, new_size
-                                    );
-                                }
-                                // The file changed on OneDrive since we last
-                                // saw it. Both versions are real work, so keep
-                                // both: the user's edit is preserved in the
-                                // cache under a conflict name, and the next
-                                // delta brings the remote version back down.
-                                Err(graph_client::GraphError::Conflict) => {
-                                    let conflict_name = conflict_copy_name(&item.name);
-                                    let conflict_path =
-                                        cache_path.with_file_name(format!("conflict-{}", item.id));
-                                    if let Err(e) = std::fs::copy(&cache_path, &conflict_path) {
-                                        error!(
-                                            "conflict on {}: could not preserve the local copy: {e}",
-                                            item.name
-                                        );
-                                    }
-                                    warn!(
-                                        "conflict on {}: it changed on OneDrive too; \
-                                         your version kept as {conflict_name}",
-                                        item.name
-                                    );
-                                    if let Err(e) =
-                                        db.set_sync_state(&item.id, &SyncState::Conflict).await
-                                    {
-                                        error!("could not mark {} conflicted: {e}", item.name);
-                                    }
-                                }
-                                Err(e) => {
-                                    // Do not let the edit disappear: queue it
-                                    // for retry. The engine drains the queue
-                                    // with backoff, and the entry survives a
-                                    // daemon restart because it lives in the DB.
-                                    error!(
-                                        "upload failed for {}: {e} — queued for retry",
-                                        item.name
-                                    );
-                                    let pending = sync_engine::PendingUpload {
-                                        item_id: item.id.clone(),
-                                        parent_id: parent_id.clone(),
-                                        name: item.name.clone(),
-                                        source_path: cache_path.clone(),
-                                        attempts: 1,
-                                        next_attempt: chrono::Utc::now()
-                                            + sync_engine::retry_delay(1),
-                                        last_error: Some(e.to_string()),
-                                    };
-                                    if let Err(e) = db.enqueue_upload(&pending).await {
-                                        error!(
-                                            "could not queue {} for retry: {e} — this edit may be lost",
-                                            item.name
-                                        );
-                                    } else if let Err(e) =
-                                        db.set_sync_state(&item.id, &SyncState::LocalOnly).await
-                                    {
-                                        error!(
-                                            "could not mark {} as pending upload: {e}",
-                                            item.name
-                                        );
-                                    }
+                                        item.name, current.name
+                                    ),
                                 }
                             }
                         }
-                    });
+
+                        let mut updated_item = current;
+                        updated_item.size = new_size;
+                        updated_item.etag = updated.e_tag;
+                        updated_item.ctag = updated.c_tag;
+                        updated_item.modified_at = updated.last_modified_date_time;
+                        updated_item.is_placeholder = false;
+                        updated_item.sync_state = SyncState::Synced;
+
+                        // Publish the ID and retire only this save's queue record.
+                        // Hold the inode lock across the swap, as in resolve_item.
+                        let old_id = std::mem::replace(&mut updated_item.id, updated.id);
+                        let mut entries = inodes.write().await;
+                        match db.finish_edit(&entry, &updated_item).await {
+                            Ok(true) => (),
+                            Ok(false) => return,
+                            Err(e) => {
+                                error!("Cannot commit uploaded edit: {e}");
+                                return;
+                            }
+                        }
+                        if old_id != updated_item.id {
+                            let mut ids = id_to_inode.write().await;
+                            if let Some(ino) = ids.remove(&old_id) {
+                                ids.insert(updated_item.id.clone(), ino);
+                                if let Some(inode) = entries.get_mut(&ino) {
+                                    inode.item_id = updated_item.id.clone();
+                                }
+                            }
+                            if let Ok(mut modes) = modes.write() {
+                                if let Some(mode) = modes.remove(&old_id) {
+                                    modes.insert(updated_item.id.clone(), mode);
+                                }
+                            }
+                            if std::fs::hard_link(&cache_path, cache_dir.join(&updated_item.id))
+                                .is_ok()
+                            {
+                                let _ = std::fs::remove_file(&cache_path);
+                            }
+                        }
+                    }
+                    // The file changed on OneDrive since we last
+                    // saw it. Both versions are real work, so keep
+                    // both: the user's edit is preserved in the
+                    // cache under a conflict name, and the next
+                    // delta brings the remote version back down.
+                    Err(graph_client::GraphError::Conflict) => {
+                        let conflict_name = conflict_copy_name(&item.name);
+                        let conflict_path =
+                            cache_path.with_file_name(format!("conflict-{}", item.id));
+                        if let Err(e) = std::fs::copy(&cache_path, &conflict_path) {
+                            error!(
+                                "conflict on {}: could not preserve the local copy: {e}",
+                                item.name
+                            );
+                            return;
+                        }
+                        warn!(
+                            "conflict on {}: it changed on OneDrive too; \
+                                         your version kept as {conflict_name}",
+                            item.name
+                        );
+                        if let Err(e) = db.finish_conflict(&entry).await {
+                            error!("could not mark {} conflicted: {e}", item.name);
+                        }
+                    }
+                    Err(_) => {
+                        if let Err(e) = db
+                            .retry_edit(
+                                &entry,
+                                sync_engine::retry_delay(1),
+                                "Upload unsuccessful".into(),
+                            )
+                            .await
+                        {
+                            error!("Cannot defer upload, retained for restart: {e}");
+                        }
+                    }
                 }
             }
-        }
-
+        });
         Ok(())
     }
 
@@ -1481,9 +1386,7 @@ impl Filesystem for OneDriveFS {
                     warn!("Failed to delete remote item {}: {e}", item.id);
                 }
             }
-            if let Err(e) = self.db.delete_item(&item.id).await {
-                warn!("Failed to delete DB item {}: {e}", item.id);
-            }
+            self.db.unlink_item(&item.id).await.map_err(|_| libc::EIO)?;
             // Drop any edit still waiting to upload — otherwise the wait expires
             // after the file is gone and puts it back.
             //
@@ -1596,10 +1499,17 @@ impl Filesystem for OneDriveFS {
                 .get_child_by_name(&new_parent_drive_id, &new_name)
                 .await
             {
+                if dest_item.id == item.id {
+                    return Ok(());
+                }
                 if !dest_item.id.starts_with("_local_") {
                     let _ = self.graph.delete_item(&dest_item.id).await;
                 }
-                let _ = self.db.delete_item(&dest_item.id).await;
+                self.db
+                    .unlink_item(&dest_item.id)
+                    .await
+                    .map_err(|_| libc::EIO)?;
+                self.pending.cancel(&dest_item.id).await;
                 let _ = std::fs::remove_file(self.cache_dir.join(&dest_item.id));
             }
 
@@ -1755,18 +1665,21 @@ impl Filesystem for OneDriveFS {
         // immediately, and upload in the background. This matches Mac OneDrive
         // behavior — files are instantly available after creation without waiting
         // for the Graph API round-trip.
-        let tmp_item_id = format!("_local_{}", INODE_COUNTER.fetch_add(1, Ordering::SeqCst));
-        let cache_path = self.cache_dir.join(&tmp_item_id);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&cache_path)
-            .map_err(|e| {
-                error!("create cache file {cache_path:?}: {e}");
-                libc::EIO
-            })?;
+        // A process-local counter starts over after a crash. Never truncate
+        // a previous daemon's only copy while allocating a new local ID.
+        let (tmp_item_id, file) = loop {
+            let id = format!("_local_{}_{}", std::process::id(), next_inode());
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(self.cache_dir.join(&id))
+            {
+                Ok(file) => break (id, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(libc::EIO.into()),
+            }
+        };
 
         // Insert a temporary DB entry so lookup/getattr/readdir find this file.
         let db_item = DbItem {
@@ -1788,13 +1701,14 @@ impl Filesystem for OneDriveFS {
         };
         if let Err(e) = self.db.upsert_item(&db_item).await {
             error!("Failed to upsert temp item on create: {e}");
+            return Err(libc::EIO.into());
         }
 
         let ino = self.get_or_create_inode(&tmp_item_id).await;
         let fh = self.next_fh();
         self.open_files.write().await.insert(fh, file);
         // Mark dirty so release() uploads the file content.
-        self.dirty_fhs.write().await.insert(fh);
+        self.mark_dirty(ino, fh).await?;
         let now_ts = Timestamp::from(SystemTime::now());
 
         Ok(ReplyCreated {

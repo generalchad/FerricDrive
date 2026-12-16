@@ -1,3 +1,4 @@
+mod edits;
 use crate::state::SyncState;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -45,6 +46,21 @@ pub struct PendingUpload {
     pub last_error: Option<String>,
 }
 
+fn read_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingUpload> {
+    Ok(PendingUpload {
+        item_id: row.get(0)?,
+        parent_id: row.get(1)?,
+        name: row.get(2)?,
+        source_path: PathBuf::from(row.get::<_, String>(3)?),
+        attempts: row.get::<_, i64>(4)? as u32,
+        next_attempt: row
+            .get::<_, String>(5)?
+            .parse::<DateTime<Utc>>()
+            .unwrap_or_else(|_| Utc::now()),
+        last_error: row.get(6)?,
+    })
+}
+
 /// Thread-safe SQLite wrapper.
 ///
 /// Uses `parking_lot::Mutex` instead of `std::sync::Mutex` to avoid mutex
@@ -60,7 +76,11 @@ pub struct Database {
 
 // Each entry upgrades user_version N to N+1. Version zero includes both
 // empty databases and all installations predating explicit versioning.
-const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[Database::migrate_v1, Database::migrate_v2];
+const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[
+    Database::migrate_v1,
+    Database::migrate_v2,
+    Database::migrate_v3,
+];
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
@@ -241,12 +261,14 @@ impl Database {
     pub async fn upsert_item(&self, item: &DbItem) -> Result<()> {
         let item = item.clone();
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             // If another item already occupies this local_path (e.g. a stale entry
             // from a previous delta sync with a different item ID), remove it first.
             // This prevents UNIQUE constraint violations on local_path when FUSE
             // creates new items that shadow stale DB entries.
             conn.execute(
-                "DELETE FROM items WHERE local_path = ?1 AND id != ?2",
+                "DELETE FROM items WHERE local_path = ?1 AND id != ?2
+                 AND id NOT IN (SELECT item_id FROM upload_queue)",
                 params![item.local_path.to_string_lossy().as_ref(), item.id],
             )?;
             conn.execute(
@@ -289,6 +311,12 @@ impl Database {
                     item.pinned as i32,
                 ],
             )?;
+            conn.execute(
+                "UPDATE upload_queue SET name=?2, parent_id=COALESCE(?3,parent_id)
+                         WHERE item_id=?1 AND (name!=?2 OR parent_id!=?3)",
+                params![item.id, item.name, item.parent_id],
+            )?;
+            tx.commit()?;
             debug!("upserted item {}", item.id);
             Ok(())
         })
@@ -691,7 +719,14 @@ impl Database {
     pub async fn delete_item(&self, id: &str) -> Result<()> {
         let id = id.to_string();
         self.with_conn(move |conn| {
-            conn.execute("DELETE FROM items WHERE id = ?1", params![id])?;
+            if conn.execute(
+                "DELETE FROM items WHERE id = ?1 AND NOT EXISTS
+                (SELECT 1 FROM upload_queue WHERE item_id=?1)",
+                params![id],
+            )? == 0
+            {
+                return Ok(());
+            }
             // The mode goes with the item. An id that came back with a stale
             // mode attached would be worse than having no mode at all.
             conn.execute("DELETE FROM local_modes WHERE item_id = ?1", params![id])?;
@@ -780,7 +815,7 @@ impl Database {
                      source_path  = excluded.source_path,
                      attempts     = excluded.attempts,
                      next_attempt = excluded.next_attempt,
-                     last_error   = excluded.last_error",
+                     phase = 'retry', last_error = excluded.last_error",
                 params![
                     entry.item_id,
                     entry.parent_id,
@@ -803,25 +838,12 @@ impl Database {
             let mut stmt = conn.prepare(
                 "SELECT item_id, parent_id, name, source_path, attempts, next_attempt, last_error
                  FROM upload_queue
-                 WHERE next_attempt <= ?1
+                 WHERE phase IN ('retry','interrupted') AND next_attempt <= ?1
                  ORDER BY next_attempt
                  LIMIT ?2",
             )?;
             let rows = stmt
-                .query_map(params![now, limit as i64], |row| {
-                    Ok(PendingUpload {
-                        item_id: row.get(0)?,
-                        parent_id: row.get(1)?,
-                        name: row.get(2)?,
-                        source_path: PathBuf::from(row.get::<_, String>(3)?),
-                        attempts: row.get::<_, i64>(4)? as u32,
-                        next_attempt: row
-                            .get::<_, String>(5)?
-                            .parse::<DateTime<Utc>>()
-                            .unwrap_or_else(|_| Utc::now()),
-                        last_error: row.get(6)?,
-                    })
-                })?
+                .query_map(params![now, limit as i64], read_upload)?
                 .filter_map(|r| r.ok())
                 .collect();
             Ok(rows)
@@ -1031,6 +1053,16 @@ impl Database {
             conn.execute_batch("BEGIN")?;
             let result: Result<()> = (|| {
                 for item in &items {
+                    // Delta must not replace the revision we edited, or steal
+                    // a pending local create's path under another ID.
+                    if conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM items WHERE
+                        (id=?1 OR local_path=?2) AND id IN (SELECT item_id FROM upload_queue))",
+                        params![item.id, item.local_path.to_string_lossy().as_ref()],
+                        |row| row.get::<_, bool>(0),
+                    )? {
+                        continue;
+                    }
                     // Evict any row that already owns this path under a different
                     // ID — the same thing `upsert_item` does. A locally created
                     // file holds its path under a temporary `_local_*` ID until

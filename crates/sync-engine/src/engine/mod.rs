@@ -95,6 +95,7 @@ impl SyncEngine {
 
     /// Spawn background tasks: remote delta poller + local filesystem watcher.
     pub async fn start(self: Arc<Self>) -> anyhow::Result<()> {
+        self.db.restart_edits().await?;
         let engine_remote = Arc::clone(&self);
         let engine_local = Arc::clone(&self);
 

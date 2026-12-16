@@ -18,9 +18,6 @@ pub struct OneDriveInterface {
     pub needs_auth: Arc<std::sync::atomic::AtomicBool>,
     pub progress: ProgressText,
     pub quota: crate::quota::QuotaCache,
-    /// Edits waiting out their quiet period in the FUSE layer. `None` when not
-    /// running on-demand, where there is no such queue.
-    pub pending_uploads: Option<Arc<vfs::PendingUploads>>,
 }
 
 #[interface(name = "com.onedrive.linux1")]
@@ -117,17 +114,9 @@ impl OneDriveInterface {
 
     /// How many edits have not reached OneDrive yet.
     ///
-    /// Both kinds count: uploads queued for retry after a failure, and edits
-    /// still waiting out their quiet period. With a debounce of any length the
-    /// second kind is the common one, and leaving it out would show "everything
-    /// synced" over work that is still only on this machine.
+    /// The durable queue includes both the live debounce and retries.
     async fn pending_uploads(&self) -> zbus::fdo::Result<u32> {
-        let queued = self.engine.pending_uploads().await as u32;
-        let waiting = match &self.pending_uploads {
-            Some(pending) => pending.count().await as u32,
-            None => 0,
-        };
-        Ok(queued + waiting)
+        Ok(self.engine.pending_uploads().await as u32)
     }
 
     /// Bytes the on-demand cache is currently using.
@@ -232,7 +221,6 @@ pub async fn export_dbus(
     recent: RecentBuffer,
     needs_auth: Arc<std::sync::atomic::AtomicBool>,
     progress: ProgressText,
-    pending_uploads: Option<Arc<vfs::PendingUploads>>,
 ) -> anyhow::Result<Connection> {
     // The interface reaches Graph only through this cache.
     let quota = crate::quota::QuotaCache::new(graph);
@@ -246,7 +234,6 @@ pub async fn export_dbus(
                 needs_auth,
                 progress,
                 quota,
-                pending_uploads,
             },
         )
         .await?;
@@ -304,7 +291,6 @@ mod tests {
                 needs_auth: Default::default(),
                 progress: Default::default(),
                 quota: crate::quota::QuotaCache::new(graph),
-                pending_uploads: None,
             },
             db,
         )

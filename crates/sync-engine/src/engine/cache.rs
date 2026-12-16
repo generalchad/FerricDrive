@@ -133,24 +133,14 @@ impl SyncEngine {
 
         let mut freed = 0u64;
         for candidate in plan_evictions(candidates, total, limit) {
-            if let Err(e) = std::fs::remove_file(&candidate.path) {
-                warn!("Cache eviction: could not remove {:?}: {e}", candidate.path);
-                continue;
-            }
-            freed += candidate.size;
-
-            // The FUSE layer re-downloads whenever the cache file is missing, so
-            // the item stays usable; the state change is what makes the file
-            // show as cloud-only again in the UI and in Dolphin.
-            if let Err(e) = self
+            match self
                 .db
-                .set_sync_state(&candidate.item_id, &SyncState::CloudOnly)
+                .evict_cache_file(&candidate.item_id, &candidate.path)
                 .await
             {
-                warn!(
-                    "Cache eviction: could not mark {} cloud-only: {e}",
-                    candidate.item_id
-                );
+                Ok(true) => freed += candidate.size,
+                Ok(false) => (),
+                Err(e) => warn!("Cache eviction failed: {e}"),
             }
         }
 

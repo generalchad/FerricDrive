@@ -172,23 +172,8 @@ impl SyncEngine {
             }
             // Remove cached file to free disk space.
             let cache_path = cache_dir.join(&db_item.id);
-            if cache_path.exists() {
-                if let Err(e) = std::fs::remove_file(&cache_path) {
-                    warn!("Could not remove cache for {}: {e}", db_item.id);
-                }
-            }
-            if let Err(e) = self.db.set_placeholder(&db_item.id, true).await {
-                warn!("Unpin: failed to set placeholder for {}: {e}", db_item.id);
-            }
-            if let Err(e) = self
-                .db
-                .set_sync_state(&db_item.id, &SyncState::CloudOnly)
-                .await
-            {
-                warn!(
-                    "Unpin: failed to set CloudOnly state for {}: {e}",
-                    db_item.id
-                );
+            if !self.db.evict_cache_file(&db_item.id, &cache_path).await? {
+                continue;
             }
             if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
                 path: db_item.local_path,

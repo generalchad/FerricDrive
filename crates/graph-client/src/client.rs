@@ -477,11 +477,31 @@ impl GraphClient {
         let size = metadata.len();
 
         if size <= LARGE_FILE_THRESHOLD {
-            self.upload_small(parent_id, name, path, if_match).await
+            self.upload_small(parent_id, name, path, if_match, false)
+                .await
         } else {
             let session = self
                 .get_upload_session(parent_id, name, size, if_match)
                 .await?;
+            self.upload_via_session(&session, path, size).await
+        }
+    }
+
+    /// A new FUSE file may already have reached Graph before a crash.
+    /// Never replace an existing name when replaying a create.
+    pub async fn upload_edit(
+        &self,
+        parent_id: &str,
+        name: &str,
+        path: &Path,
+        etag: Option<&str>,
+    ) -> GraphResult<DriveItem> {
+        let size = tokio::fs::metadata(path).await?.len();
+        if size <= LARGE_FILE_THRESHOLD {
+            self.upload_small(parent_id, name, path, etag, etag.is_none())
+                .await
+        } else {
+            let session = self.edit_session(parent_id, name, etag).await?;
             self.upload_via_session(&session, path, size).await
         }
     }
@@ -492,6 +512,7 @@ impl GraphClient {
         name: &str,
         path: &Path,
         if_match: Option<&str>,
+        create_only: bool,
     ) -> GraphResult<DriveItem> {
         let url = format!(
             "{}/me/drive/items/{parent_id}:/{}:/content",
@@ -518,6 +539,11 @@ impl GraphClient {
                     if let Some(etag) = if_match {
                         req = req.header("If-Match", etag);
                     }
+                    if create_only {
+                        req = req
+                            .header("If-None-Match", "*")
+                            .query(&[("@microsoft.graph.conflictBehavior", "fail")]);
+                    }
                     let resp = req.body(data).send().await?;
                     Ok(resp)
                 }
@@ -540,6 +566,26 @@ impl GraphClient {
         _size: u64,
         if_match: Option<&str>,
     ) -> GraphResult<UploadSession> {
+        self.create_session(parent_id, name, if_match, false).await
+    }
+
+    pub async fn edit_session(
+        &self,
+        parent_id: &str,
+        name: &str,
+        etag: Option<&str>,
+    ) -> GraphResult<UploadSession> {
+        self.create_session(parent_id, name, etag, etag.is_none())
+            .await
+    }
+
+    async fn create_session(
+        &self,
+        parent_id: &str,
+        name: &str,
+        if_match: Option<&str>,
+        create_only: bool,
+    ) -> GraphResult<UploadSession> {
         let url = format!(
             "{}/me/drive/items/{parent_id}:/{}:/createUploadSession",
             self.base_url,
@@ -547,7 +593,7 @@ impl GraphClient {
         );
         let body = CreateUploadSessionRequest {
             item: UploadSessionItem {
-                conflict_behavior: "replace".into(),
+                conflict_behavior: if create_only { "fail" } else { "replace" }.into(),
                 name: name.to_string(),
             },
         };
@@ -571,7 +617,7 @@ impl GraphClient {
             })
             .await?;
         let session: UploadSession = resp.json().await?;
-        debug!("Upload session created: {}", session.upload_url);
+        debug!("Upload session created");
         Ok(session)
     }
 
