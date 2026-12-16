@@ -10,7 +10,9 @@ work exists. Historical completed notes remain in `DEVLOG.md`.
 2. Read the relevant sections of `ENGINEERING.md` and `CONTEXT.md`.
 3. Inspect the closest existing test and implementation before editing.
 4. Keep the change to one logical outcome and update docs/user notes with it.
-5. Run the narrowest useful tests while working, then all required gates.
+5. Apply the [change requirements](ENGINEERING.md#additional-requirements-by-change).
+   Run focused tests, all applicable local gates and the SonarQube secrets
+   scan. Track CI and the candidate's SonarQube Quality Gate through sign-off.
 6. For FUSE, OAuth, Graph, database, D-Bus, installer, or data-preservation
    changes, state the failure path and recovery behavior in the PR.
 

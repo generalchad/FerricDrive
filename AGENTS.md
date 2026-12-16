@@ -27,6 +27,11 @@ service, a D-Bus control surface, a tray/flyout UI, and a command-line client.
   or a documented reason that they cannot be automated.
 - Never place tokens, client secrets, request bodies, or user file contents in
   logs or documentation.
+- Apply every matching change category and gate in
+  [ENGINEERING.md](docs/ENGINEERING.md#additional-requirements-by-change).
+  Run SonarQube secrets checks on changed files before each local commit.
+  Require all applicable tests, CI and the SonarQube Quality Gate for the
+  exact candidate revision before merge or release. Report gaps explicitly.
 - Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
   and `cargo test --workspace` before calling a code change complete.
 

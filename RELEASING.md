@@ -30,7 +30,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 ONEDRIVE_REQUIRE_FUSE=1 cargo test --workspace
 ```
 
-6. Commit the release as one logical unit.
+6. Complete the [local gates](docs/ENGINEERING.md#before-each-local-commit)
+   including the SonarQube secrets scan and commit the release as one logical
+   unit. Before tagging, verify [CI and SonarQube](docs/ENGINEERING.md#before-merge-and-release)
+   both passed on the exact release commit. Record the evidence and any
+   required operator acceptance. Stop if any required gate is unresolved.
 7. Tag and push `vX.Y.Z`.
 8. Watch the release workflow and inspect the generated archive and checksum.
 9. Install and uninstall the archive on a clean test account. Check daemon,

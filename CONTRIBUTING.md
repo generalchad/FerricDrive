@@ -52,16 +52,11 @@ Report security problems privately as described in
    `graph-client` and the VFS round-trip test.
 5. Update `docs/CONTEXT.md` for behavior changes and `CHANGELOG.md` for changes
    users can notice.
-6. Run the gates:
-
-```bash
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
-The FUSE round-trip test may skip on a development host without `/dev/fuse`.
-CI sets `ONEDRIVE_REQUIRE_FUSE=1` to make that skip a failure.
+6. Follow the [validation checklist](docs/ENGINEERING.md#1-environment-and-gates)
+   for every applicable change type. Run the local gates including the
+   SonarQube secrets scan. Include test results and remaining manual checks
+   in your PR. Merge requires passing CI and a passing SonarQube Quality Gate
+   for the revision under review.
 
 ## Pull requests
 
