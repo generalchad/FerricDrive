@@ -44,6 +44,11 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   mounts owned by the current user. Ambiguous mounts and PIDs stop startup
   for inspection.
 
+### Security
+
+- Updated bundled SQLite, TLS, JSON and URL dependencies to address
+  RustSec advisories. The sync database schema is unchanged.
+
 ### Documentation
 
 - Added an engineering, architecture, planning, task, and tooling documentation
