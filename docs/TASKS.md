@@ -77,14 +77,6 @@ argument/URL unit check.
 **Done when:** a clean install fetches FerricDrive's own tagged assets and no
 legacy repository URL remains unless explicitly documented for migration.
 
-### R2. Make versions one source of truth
-
-All seven manifests repeat `0.15.0`, and release packaging stamps a workflow
-value separately.
-
-**Done when:** version selection and release-tag validation are centralized and
-the workflow fails on drift.
-
 ### R3. Add release artifact smoke tests
 
 **Done when:** a clean runner installs the archive in an isolated user

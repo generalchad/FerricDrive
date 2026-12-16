@@ -5,13 +5,11 @@ milestone status.
 
 ## Versioning
 
-FerricDrive follows SemVer while the project remains below 1.0. The seven
-crate manifests currently carry their versions independently and are released
-as one application. Change all seven versions together unless the package
-layout is deliberately split.
-
-Release tags use `vX.Y.Z`. The release workflow also accepts a manually
-entered version and normalizes a missing leading `v`.
+All crates inherit `workspace.package.version` from the root `Cargo.toml`.
+Release tags use `vX.Y.Z`. Manual dispatch accepts the same version with
+or without the leading `v`. Preview the validated tag from the repository
+root with `python3 .github/scripts/release_version.py` (Python 3.11 or later).
+Any mismatch stops packaging.
 
 `ONEDRIVE_RELEASE_VERSION` is stamped into release binaries. Builds without it
 report the Cargo package version followed by `(development build)`.
@@ -22,8 +20,8 @@ report the Cargo package version followed by `(development build)`.
 2. Confirm user data behavior through the current VFS and sync tests.
 3. Review `docs/CONTEXT.md`, `docs/ROADMAP.md`, and `CHANGELOG.md`; remove
    claims that do not match the code.
-4. Update every crate version and run `cargo check --workspace` without
-   intentionally updating unrelated dependencies.
+4. Update the workspace version and run `cargo check --workspace`. Include
+   the resulting `Cargo.lock` version changes in the release commit.
 5. Run:
 
 ```bash
@@ -45,7 +43,7 @@ ONEDRIVE_REQUIRE_FUSE=1 cargo test --workspace
 `.github/workflows/release.yml`:
 
 1. installs Rust, D-Bus, pkg-config, FUSE 3, and their development packages;
-2. resolves the version from the tag or dispatch input;
+2. checks the tag or dispatch input against the workspace version;
 3. builds the workspace in release mode;
 4. stages `onedrive-daemon`, `odctl`, and `onedrive-flyout`;
 5. includes the service, installer, README, assets, and Dolphin extension;

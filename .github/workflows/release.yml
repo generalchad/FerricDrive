@@ -30,29 +30,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # A dispatch input is free text and the tag is used verbatim, so a
-      # version typed without the leading "v" produces a tag the push trigger
-      # ("v*") would never match and install.sh does not recognise. Normalise
-      # once, here, rather than relying on whoever types it.
-      - name: Resolve the version
+      - name: Validate the release tag against the workspace
         id: version
+        env:
+          REQUESTED_VERSION: ${{ github.event.inputs.version || github.ref_name }}
         run: |
-          VERSION="${{ github.event.inputs.version || github.ref_name }}"
-          case "$VERSION" in
-            v*) ;;
-            *) VERSION="v$VERSION" ;;
-          esac
+          VERSION="$(python3 .github/scripts/release_version.py "$REQUESTED_VERSION")"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Releasing $VERSION"
 
       - name: Build
-        # Stamps the release into the binaries: every crate is version 0.1.0, so
-        # without this `odctl --version` and the daemon's startup log both
-        # report "0.1.0" for every build ever shipped — no way to tell whether
-        # an upgrade took.
         env:
           ONEDRIVE_RELEASE_VERSION: ${{ steps.version.outputs.version }}
-        run: cargo build --release --workspace
+        run: cargo build --release --workspace --locked
 
       - name: Package
         run: |

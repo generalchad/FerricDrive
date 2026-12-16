@@ -28,6 +28,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check workspace versions and release tag validation
+        run: python3 -B .github/scripts/test_release_version.py
+
       - name: Check formatting
         run: cargo fmt --check
 

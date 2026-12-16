@@ -1,6 +1,6 @@
 [package]
 name = "flyout"
-version = "0.15.0"
+version.workspace = true
 edition = "2021"
 
 [[bin]]

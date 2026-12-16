@@ -94,9 +94,9 @@ background request. The flyout shows subsequent activity.
 
 ### M5 - Packaging and release provenance
 
-CI, Dependabot, release packaging, and checksums exist. Release signing,
-installer provenance, repository-name cleanup, version consistency, and
-artifact smoke tests remain.
+CI checks that every crate inherits the workspace version. Release packaging
+validates tags and produces checksums. Release signing, installer provenance,
+repository-name cleanup and artifact smoke tests remain.
 
 ### M6 - Long-running reliability and recovery
 
@@ -215,8 +215,8 @@ is used to make a Linux parity claim.
 
 1. Exercise conflict recovery, shutdown, restart, and stale-mount behavior
    end to end (S4/S5/P2).
-2. Correct installer provenance and release version/artifact behavior
-   (R1-R4).
+2. Correct installer provenance, smoke-test artifacts and sign releases
+   (R1/R3/R4).
 3. Build the OneDrive parity matrix and finish sustained real-account
    acceptance (A1/O).
 4. Migrate provider/account persistence and extract the provider contract
