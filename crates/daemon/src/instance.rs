@@ -78,6 +78,11 @@ impl Drop for Instance {
         if let Err(e) = self.0.set_len(0) {
             tracing::warn!("Could not clear daemon PID: {e}");
         }
+        // A concurrent child launch can keep the open file description alive
+        // until exec. Release our lock explicitly after the final PID write.
+        if let Err(e) = self.0.unlock() {
+            tracing::warn!("Could not release daemon PID lock: {e}");
+        }
     }
 }
 
@@ -103,6 +108,20 @@ mod tests {
         fs::write(&path, "replacement").unwrap();
         drop(guard);
         assert_eq!(fs::read_to_string(path).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn an_inherited_descriptor_does_not_delay_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pid");
+        let guard = Instance::acquire(&path).unwrap();
+        // Like a child between fork and exec, this still references the
+        // same open file description when the daemon exits.
+        let inherited = guard.0.try_clone().unwrap();
+        drop(guard);
+        let _restarted = Instance::acquire(&path).unwrap();
+        drop(inherited);
+        assert!(Instance::acquire(&path).is_err());
     }
 
     #[test]

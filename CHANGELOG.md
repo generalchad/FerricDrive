@@ -21,6 +21,9 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ### Fixed
 
+- A clean daemon restart now releases the PID lock even when another process
+  briefly holds a copy of the file descriptor.
+
 - Files On-Demand atomic saves now check the destination revision and keep
   the remote file intact on failure. Unsafe replacements return an error so
   the draft can be saved separately.

@@ -279,7 +279,9 @@ At startup the daemon:
 The daemon holds an exclusive lock on the per-user PID file. It checks
 existing records for compatibility with older daemons. A live or uncertain
 PID stops startup. Shutdown flushes debounced edits for up to 60 seconds,
-unmounts the session and clears the PID while retaining the lock file.
+unmounts the session, clears the PID and explicitly releases the lock while
+retaining the file. A newly spawned process can briefly inherit the file
+descriptor without blocking a clean restart.
 
 Startup only detaches a disconnected FUSE mount with the FerricDrive source
 and current user ID at the configured path. It rechecks the kernel mount ID
