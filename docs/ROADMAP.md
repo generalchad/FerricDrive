@@ -47,6 +47,10 @@ for OneDrive on Linux.
    must carry the existing OneDrive implementation without regressions and
    then support a second provider without spreading special cases through the
    engine or filesystem backend.
+10. **Support personal and Microsoft 365 work or school accounts.** Validate
+    both account classes with the appropriate registration and tenant consent.
+    Current profiles remain single-account; concurrent accounts and safe
+    account switching require future identity isolation.
 
 ## 3. Current milestones
 

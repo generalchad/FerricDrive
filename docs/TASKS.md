@@ -116,7 +116,6 @@ Use the [recovery guide](TOOLS.md#8-recovering-sync-state-and-sign-in) on a
 disposable account to verify that a backed-up edit survives sign-in recovery.
 Compare the exported copy privately before resuming.
 
-- Dogfood browser/device-code auth with personal and tenant accounts.
 - Exercise offline, sleep/resume, throttling, and 410 delta resync.
 - Test large drives, many small files, and nested selected folders.
 - Install, upgrade, uninstall, and purge on a clean Linux user account.
@@ -124,6 +123,46 @@ Compare the exported copy privately before resuming.
 
 These require human/operator confirmation; automated tests are necessary but
 not a substitute.
+
+### O1. Align first-run registration with both sign-in flows
+
+The Azure CLI setup in `graph-client/src/setup.rs` creates a multi-account-type
+registration, but only registers the native-client redirect; browser sign-in
+requires `http://localhost`. Its generated config also uses the CLI's tenant
+ID rather than `common`. The manual fallback mentions both account types but
+does not describe the browser redirect. See the registration instructions in
+`README.md` and the actual OAuth requests in `graph-client/src/auth.rs`.
+
+Add the localhost mobile/desktop redirect to new automatic registrations and
+update the manual first-run guidance to describe both account types, both
+sign-in flows and the tenant choice. Keep the existing tenant selection and
+existing registrations unchanged; explain how an operator can deliberately
+choose `common`. Do not log codes or tokens. Use focused tests for the generated
+registration arguments and guidance, including CLI failure/manual fallback;
+follow the Graph/OAuth gates in `ENGINEERING.md`.
+
+**Done when:** a new automatic registration has the browser redirect, manual
+guidance covers both flows and the deliberate tenant choice, tests cover the
+changed behavior, and remaining tenant-dependent checks are recorded under O2.
+Failure to create or update a registration must be visible; retain existing
+config and token state for retry.
+
+### O2. Validate personal and work account sign-in
+
+Use separate disposable Linux users and test drives; never switch accounts in
+an existing profile or expose credentials. With a registration configured as
+in `README.md`, exercise browser and device-code sign-in, token refresh and
+restart for personal and work/school accounts. Verify a small read and write
+against the intended drive. Test denied consent and sign-in expiry without
+discarding pending data; where a tenant blocks device code or requires admin
+consent, record that policy result rather than weakening it.
+
+Record the candidate revision, account class, auth flow, consent/policy outcome,
+and pass/fail for sign-in, refresh, restart and sync. Do not record account
+identifiers, tokens, authorization codes, private paths or file contents.
+Update the personal/work row in `ONEDRIVE_PARITY.md` only with actual evidence.
+Live account and tenant validation requires an operator; mock tests do not
+replace it.
 
 ## A. Provider and platform architecture
 

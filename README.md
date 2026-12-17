@@ -122,15 +122,34 @@ application requests:
 - `offline_access`
 - `User.Read`
 
-For automatic first-run setup, the daemon can guide an administrator through
-registration. A manual registration must support both the personal/multi-tenant
-account type you intend to use and the browser callback on `http://localhost`.
+For both personal and Microsoft 365 work or school accounts, create a
+registration with **Accounts in any organizational directory and personal
+Microsoft accounts** as its supported account types. In Authentication, add
+the **Mobile and desktop applications** platform with `http://localhost` for
+browser sign-in and enable public-client flows for device-code sign-in. Under
+Microsoft Graph API permissions, add the delegated permissions
+`Files.ReadWrite.All` and `User.Read`. The app requests `offline_access` for
+refresh tokens. This public client does not need a client secret. See
+[Microsoft's registration guide](https://learn.microsoft.com/en-us/graph/auth-register-app-v2).
 
-Create or review:
+For automatic first-run setup, the daemon can guide an administrator through
+registration, but its generated registration currently needs the localhost
+redirect added for browser sign-in. It also writes the Azure CLI's tenant ID
+when that setup path succeeds. Review the registration and config for the
+intended accounts. Work or school tenants can require administrator consent or
+block device-code sign-in; consult the tenant administrator rather than
+bypassing organizational policy.
+
+Create or edit the config below; do not overwrite an existing configuration:
 
 ```bash
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/onedrive-linux"
-cat > "${XDG_CONFIG_HOME:-$HOME/.config}/onedrive-linux/config.toml" <<'EOF'
+nano "${XDG_CONFIG_HOME:-$HOME/.config}/onedrive-linux/config.toml"
+```
+
+For a new config, use:
+
+```toml
 client_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 tenant_id = "common"
 on_demand = true
@@ -141,12 +160,18 @@ max_upload_threads = 4
 max_download_threads = 4
 excluded_patterns = ["*.tmp", "~$*", ".~lock.*", "desktop.ini", "thumbs.db"]
 auth_method = "auto"
-EOF
 ```
 
 If `sync_dir` is omitted, FerricDrive uses the current user's `~/OneDrive`.
 When setting it explicitly, use an absolute path; TOML deserialization does not
-expand a literal `~`.
+expand a literal `~`. Use a new, empty directory for testing: on-demand setup
+may move existing contents aside when preparing the mount.
+
+With a registration supporting both account types, `tenant_id = "common"`
+allows either class to sign in, subject to tenant policy. Each current profile
+holds only one account and drive. Do not sign a different account into existing
+state; use separate Linux users for personal and work testing. See the
+[recovery guide](docs/TOOLS.md#8-recovering-sync-state-and-sign-in).
 
 Optional selective sync:
 

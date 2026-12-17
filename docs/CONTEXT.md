@@ -140,6 +140,13 @@ compatibility boundary for the database and D-Bus clients.
 Tokens are stored with restrictive permissions. `auto` chooses browser
 authorization when a graphical display is present and device-code otherwise.
 Browser authorization uses PKCE with a localhost callback.
+The intended account scope includes personal Microsoft accounts and Microsoft
+365 work or school accounts, subject to registration and tenant policy.
+`common` can address both with a matching registration. Automatic Azure CLI
+setup registers the native-client redirect and writes the CLI's tenant ID; it
+does not add the `http://localhost` redirect required by browser sign-in.
+One profile has one token set and database; neither simultaneous accounts nor
+safe account switching within existing state is implemented.
 
 `GraphClient` uses Microsoft Graph v1.0. It retries selected transient Graph and
 network failures with backoff and honors `Retry-After` for rate limits. A 401 is
