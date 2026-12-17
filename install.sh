@@ -137,6 +137,7 @@ else
     tar xzf "$TMP/$TARBALL" -C "$TMP"
     SRC="$TMP/onedrive-linux-$VERSION-x86_64"
 fi
+[ -f "$SRC/$SERVICE" ] || die "Incomplete release, missing $SERVICE."
 for bin in onedrive-daemon odctl onedrive-flyout; do
     [ -f "$SRC/$bin" ] || die "Incomplete release, missing $bin."
 done
@@ -158,27 +159,7 @@ esac
 
 # ── systemd unit ─────────────────────────────────────────────────────────────
 say "Installing systemd user service…"
-cat > "$UNIT_DIR/$SERVICE" <<EOF
-[Unit]
-Description=OneDrive for Linux
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=%h/.local/bin/onedrive-daemon
-Restart=on-failure
-RestartSec=5
-Environment=RUST_LOG=info
-
-[Install]
-WantedBy=default.target
-EOF
-# A machine with no session bus (a container, a build box) has no systemd user
-# instance to reload. Under `set -e` the failure aborted the install part-way,
-# leaving the launcher entry and icons unwritten — so --no-service, whose whole
-# point is installing without systemd, could not finish.
-systemctl --user daemon-reload 2>/dev/null || true
+install -m 644 "$SRC/$SERVICE" "$UNIT_DIR/$SERVICE"
 ok "Service installed"
 
 # ── Dolphin right-click menu (plain file, no compilation) ────────────────────
@@ -493,16 +474,22 @@ if [ "$NO_SERVICE" = 0 ]; then
     # `enable --now` does nothing to an already-active unit, so re-running the
     # installer to upgrade would leave the previous binary running. Enable for
     # autostart, then restart unconditionally to pick up the new binaries.
+    systemctl --user daemon-reload || die "Could not reload the user manager. Check your systemd user session."
     systemctl --user enable "$SERVICE"
     systemctl --user restart "$SERVICE"
-    ok "OneDrive is running — look for the cloud icon in your system tray."
+    systemctl --user is-enabled --quiet "$SERVICE" || die "Login startup is unconfirmed. Check systemctl --user is-enabled $SERVICE."
+    systemctl --user is-active --quiet "$SERVICE" || die "Service is inactive. Check systemctl --user status $SERVICE."
+    ok "Service active and enabled at login. Check sync with odctl status."
 else
-    warn "Service not started (missing config or --no-service). Start later with:"
-    echo "     systemctl --user enable --now $SERVICE"
+    warn "Files installed. Service state and login startup left unchanged."
+    echo "     To enable and start the installed version:"
+    echo "     systemctl --user daemon-reload"
+    echo "     systemctl --user enable $SERVICE"
+    echo "     systemctl --user restart $SERVICE"
 fi
 
 echo
-ok "Done! OneDrive starts automatically at login."
+ok "Installation complete."
 echo "     Open it from your application menu (search for \"OneDrive\"), or"
 echo "     left-click the cloud icon in the system tray."
 echo "     Command line, if you want it: odctl status · odctl pin <path>"

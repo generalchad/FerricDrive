@@ -14,6 +14,7 @@ DIST = f"onedrive-linux-{TAG}-x86_64"
 ARCHIVE = f"{DIST}.tar.gz"
 LATEST = "https://api.github.com/repos/generalchad/FerricDrive/releases/latest"
 URL = f"https://github.com/generalchad/FerricDrive/releases/download/{TAG}/{ARCHIVE}"
+SERVICE = "onedrive-linux.service"
 BINARIES = ("onedrive-daemon", "odctl", "onedrive-flyout")
 
 
@@ -28,6 +29,7 @@ class InstallerTests(unittest.TestCase):
         self.dist.mkdir()
         for name in BINARIES:
             (self.dist / name).write_text(f"fixture {name}")
+        shutil.copyfile(ROOT / "config/systemd" / SERVICE, self.dist / SERVICE)
         shutil.copytree(ROOT / "assets", self.dist / "assets")
         archive = self.root / ARCHIVE
         with tarfile.open(archive, "w:gz") as tar:
@@ -55,14 +57,17 @@ cp "$FIXTURE/${url##*/}" "$2"
         tool.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
         tool.chmod(0o755)
 
-    def install(self, *args, success=True, tag=TAG):
-        result = subprocess.run(
-            ["bash", ROOT / "install.sh", "--no-service", "--setup-azure", *args],
+    def run_installer(self, *args, tag=TAG):
+        return subprocess.run(
+            ["bash", ROOT / "install.sh", *args],
             cwd=self.dist if "--local" in args else self.home,
             env={"PATH": f"{self.root}:/usr/bin:/bin", "HOME": str(self.home),
                  "FIXTURE": str(self.root), "URL": URL, "LATEST": LATEST, "TAG": tag},
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
         )
+
+    def install(self, *args, success=True, tag=TAG):
+        result = self.run_installer("--no-service", "--setup-azure", *args, tag=tag)
         self.assertEqual(result.returncode == 0, success, result.stderr)
         for name in BINARIES:
             installed = self.home / ".local/bin" / name
@@ -72,6 +77,10 @@ cp "$FIXTURE/${url##*/}" "$2"
             else:
                 self.assertFalse(installed.exists())
         if success:
+            self.assertIn("login startup left unchanged", result.stdout)
+            self.assertNotIn("enabled at login", result.stdout)
+            unit = self.home / ".config/systemd/user" / SERVICE
+            self.assertEqual(unit.read_bytes(), (self.dist / SERVICE).read_bytes())
             icons = self.home / ".local/share/icons/hicolor/scalable/apps"
             for svg in (self.dist / "assets").rglob("*.svg"):
                 self.assertEqual((icons / svg.name).read_bytes(), svg.read_bytes())
@@ -85,6 +94,72 @@ cp "$FIXTURE/${url##*/}" "$2"
 
     def test_local_never_downloads(self):
         self.assertEqual(self.install("--local"), [])
+
+    def test_missing_unit_stops_before_binaries(self):
+        (self.dist / SERVICE).unlink()
+        self.install("--local", success=False)
+
+    def test_upgrade_and_uninstall_preserve_state(self):
+        self.stub("systemctl", 'echo "$*" >> "$FIXTURE/service_calls"')
+        # The checksummed fixture archive still contains the newer release.
+        for name in BINARIES:
+            (self.dist / name).write_text(f"previous {name}")
+        (self.dist / SERVICE).write_text("previous unit")
+        self.install("--local")
+        self.assertFalse((self.root / "service_calls").exists())
+        state = [self.home / path for path in (
+            ".config/onedrive-linux/config.toml", ".config/onedrive-linux/tokens.json",
+            ".local/share/onedrive-linux/sync.db", ".local/share/onedrive-linux/recovery/draft",
+            ".cache/onedrive-linux/files/pending", "OneDrive/local",
+        )]
+        for path in state:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        upgraded = self.run_installer("--version", TAG)
+        self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+        self.assertIn("active and enabled at login", upgraded.stdout)
+        self.assertEqual((self.root / "service_calls").read_text().splitlines(), [
+            "--user daemon-reload", f"--user enable {SERVICE}", f"--user restart {SERVICE}",
+            f"--user is-enabled --quiet {SERVICE}", f"--user is-active --quiet {SERVICE}",
+        ])
+        for name in BINARIES:
+            self.assertEqual((self.home / ".local/bin" / name).read_text(), f"fixture {name}")
+        unit = self.home / ".config/systemd/user" / SERVICE
+        self.assertEqual(unit.read_bytes(), (ROOT / "config/systemd" / SERVICE).read_bytes())
+        for path in state:
+            self.assertEqual(path.read_bytes(), b"fixture")
+        removed = self.run_installer("--uninstall")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        for name in BINARIES:
+            self.assertFalse((self.home / ".local/bin" / name).exists())
+        self.assertFalse((self.home / ".config/systemd/user" / SERVICE).exists())
+        for path in state:
+            self.assertEqual(path.read_bytes(), b"fixture")
+
+    def test_service_failures_never_report_success(self):
+        config = self.home / ".config/onedrive-linux"
+        config.mkdir(parents=True)
+        (config / "config.toml").touch()
+        (config / "tokens.json").touch()
+        for step in ("daemon-reload", "enable", "restart", "is-enabled", "is-active"):
+            with self.subTest(step=step):
+                self.stub("systemctl", f'[[ "$2" != "{step}" ]]')
+                result = self.run_installer("--local")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("active and enabled at login", result.stdout)
+
+    def test_rejected_upgrade_keeps_previous_binaries_and_unit(self):
+        self.install("--local")
+        installed = [self.home / ".local/bin" / name for name in BINARIES]
+        installed.append(self.home / ".config/systemd/user" / SERVICE)
+        for path in installed:
+            path.write_bytes(b"previous")
+        self.checksum.write_text(f"{'0' * 64}  {ARCHIVE}\n")
+        result = self.run_installer("--no-service", "--version", TAG)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Checksum mismatch", result.stderr)
+        for path in installed:
+            self.assertEqual(path.read_bytes(), b"previous")
 
     def test_invalid_tag(self):
         for args in [("--version", "../other"), ("--version", ""), ("--version",)]:

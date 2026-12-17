@@ -58,7 +58,7 @@ for OneDrive on Linux.
 | M4 - Desktop and CLI controls | implemented |
 | M5 - Packaging and release provenance | partial |
 | M6 - Long-running reliability and recovery | automated recovery coverage in place, live acceptance pending |
-| M7 - Broad platform/install support | planned |
+| M7 - Broad platform/install support | installer and platform checks implemented, desktop and signing acceptance open |
 | M8 - Provider-independent sync core | planned |
 | M9 - Additional providers on Linux | planned |
 | M10 - Windows platform support | planned |
@@ -118,12 +118,12 @@ to compare aggregate counts across runs.
 
 ### M7 - Broad platform/install support
 
-Planned:
-
-- verify major KDE/GNOME and distribution variants;
-- make systemd/autostart behavior consistently observable;
-- clarify FUSE permission guidance without unsafe defaults;
-- test signed/provenanced release installation and upgrades.
+The [support matrix](PLATFORMS.md) distinguishes automated distribution
+coverage from operator sessions. The installer checks activation and login
+startup separately and uses the release unit. Offline tests cover upgrades,
+checksum failures and state preservation. FUSE diagnostics keep access
+private. Complete the Plasma and GNOME sessions and verify published
+installs and signed upgrades after R1 and R4.
 
 ### M8 - Provider-independent sync core
 

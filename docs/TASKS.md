@@ -86,10 +86,12 @@ workflow integration.
 
 ## P. Platform and product
 
-### P3. Establish support matrix
+### P3. Record platform acceptance
 
-**Done when:** docs and CI identify tested distributions, desktop tray
-implementations, systemd requirements, and supported FUSE/KDE versions.
+Follow the [Linux support matrix](PLATFORMS.md) and attach checks for each
+candidate revision. Record the exact distribution and desktop versions,
+tray implementation, systemd startup, FUSE mount and Dolphin results before
+promoting a test target to supported.
 
 ### P4. Validate long-running metrics on real drives
 

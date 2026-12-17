@@ -28,6 +28,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Record Linux, systemd and FUSE versions
+        run: |
+          cat /etc/os-release
+          systemctl --version
+          fusermount3 --version
+
       - name: Check workspace versions and release tag validation
         run: python3 -B .github/scripts/test_release_version.py
 
@@ -48,6 +54,30 @@ jobs:
         # stopped shipping /dev/fuse would quietly reduce the only end-to-end
         # test to a no-op, and CI would stay green.
         run: ONEDRIVE_REQUIRE_FUSE=1 cargo test --workspace
+
+  installer-platforms:
+    name: Offline upgrade and service checks (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:bookworm-slim', 'fedora:latest']
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install fixture dependencies
+        run: |
+          if command -v apt-get >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends git ca-certificates python3 tar gzip
+          else
+            dnf install -y git python3 tar gzip
+          fi
+          cat /etc/os-release
+      - uses: actions/checkout@v7
+      - name: Exercise installer with isolated home and simulated user manager
+        run: |
+          bash -n install.sh
+          python3 -B .github/scripts/test_installer.py
 
   release-smoke:
     name: Release archive smoke test
@@ -89,6 +119,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             base-devel cmake extra-cmake-modules kio qt6-base git
+          pacman -Q kio qt6-base extra-cmake-modules
 
       - uses: actions/checkout@v7
 

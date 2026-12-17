@@ -78,8 +78,9 @@ Arch:
 sudo pacman -S fuse3 dbus pkgconf
 ```
 
-You may need to add your user to a `fuse` group depending on the distribution.
-Do not use `allow_other` unless you understand the local multi-user exposure.
+See the [Linux support matrix](docs/PLATFORMS.md) for desktop targets and
+the [FUSE checks](docs/TOOLS.md#6-files-on-demand-diagnostics) for permission
+issues. Keep mount access private to your user.
 
 ## Install from a checkout
 
@@ -95,7 +96,7 @@ restarts the service. It does not purge configuration or OneDrive data.
 
 After `cargo build --release`, `deploy.sh` is the supported local checkout path.
 `install.sh --local` is intended to run from an unpacked release directory that
-contains the three binaries plus `assets/` and `extensions/`:
+contains the three binaries, `onedrive-linux.service`, `assets/` and `extensions/`.
 
 ```bash
 # From an unpacked release directory:
@@ -165,10 +166,16 @@ denied. Save inside a selected folder or update the selection and restart.
 
 ## Run
 
-For an installed systemd service:
+The release installer checks service activation and login startup. With
+`--no-service`, files are installed without changing a running process or
+its enablement. A checkout deployment starts the service and leaves login
+enablement to you. To enable login startup and load the installed version,
+close editors first and run
 
 ```bash
-systemctl --user enable --now onedrive-linux.service
+systemctl --user daemon-reload
+systemctl --user enable onedrive-linux.service
+systemctl --user restart onedrive-linux.service
 systemctl --user status onedrive-linux.service
 journalctl --user -u onedrive-linux.service -f
 ```
@@ -300,8 +307,8 @@ Leave the database and cache intact for the next poll.
 **Config file not found.** Run the daemon's first-use setup or create the file
 shown above.
 
-**FUSE mount fails.** Check `/dev/fuse`, the `fuse3` package, membership in the
-distribution's `fuse` group, and the configured directory with `findmnt`.
+**FUSE mount fails.** Check [device access and the mount helper](docs/TOOLS.md#6-files-on-demand-diagnostics)
+and the configured directory with `findmnt`.
 Use a dedicated directory without nested mounts or a symlink at the mountpoint.
 Restarting the daemon recovers disconnected mounts marked `ferricdrive` for
 your user. Older generic FUSE mounts require manual identification. Check

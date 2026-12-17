@@ -10,9 +10,10 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$dist"
 cp target/release/{onedrive-daemon,odctl,onedrive-flyout} "$stage/$dist/"
-cp config/systemd/onedrive-linux.service deploy.sh install.sh README.md "$stage/$dist/"
+cp config/systemd/onedrive-linux.service deploy.sh install.sh README.md \
+    LICENSE CODE_SIGNING_POLICY.md CONTRIBUTING.md RELEASING.md SECURITY.md "$stage/$dist/"
 # Local Dolphin builds leave generated files beside the sources.
-git ls-files -z -- assets extensions | xargs -0 cp --parents -t "$stage/$dist"
+git ls-files -z -- assets extensions docs | xargs -0 cp --parents -t "$stage/$dist"
 
 mkdir -p target/dist
 tar czf "target/dist/$dist.tar.gz" -C "$stage" "$dist"

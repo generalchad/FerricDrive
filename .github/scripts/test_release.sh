@@ -18,7 +18,7 @@ trap 'rm -rf "$work"' EXIT
 tar xzf "$archive" -C "$work"
 cd "$work/$dist"
 mkdir -m 700 "$work"/{home,run,bin}
-# Even --no-service attempts a daemon-reload. Never contact a real user manager.
+# Guard against accidental contact with a real user manager.
 ln -s /usr/bin/true "$work/bin/systemctl"
 env -i HOME="$work/home" XDG_RUNTIME_DIR="$work/run" PATH="$work/bin:/usr/bin:/bin" \
     TAG="$tag" timeout -k 5s 60s dbus-run-session -- bash -euo pipefail <<'SMOKE'
@@ -36,6 +36,10 @@ CONFIG
 # An expired, empty credential with no refresh option fails locally before HTTP.
 echo '{"access_token":"","expires_at":"2000-01-01T00:00:00Z","token_type":"Bearer","scope":""}' > "$config/tokens.json"
 
+phase="offline documentation"
+for doc in LICENSE CODE_SIGNING_POLICY.md docs/{CONTEXT,PLATFORMS,TOOLS}.md; do
+    test -s "$doc"
+done
 phase="local installation"
 ./install.sh --local --no-service </dev/null
 bin="$HOME/.local/bin"
@@ -49,10 +53,9 @@ phase="icon installation"
 for icon in assets/onedrive-linux.svg assets/icons/onedrive-{cloud,partial,upload}.svg; do
     cmp "$icon" "$share/icons/hicolor/scalable/apps/${icon##*/}"
 done
-for unit in onedrive-linux.service "$HOME/.config/systemd/user/onedrive-linux.service"; do
-    phase="checking $unit"
-    grep -Fxq 'ExecStart=%h/.local/bin/onedrive-daemon' "$unit"
-done
+phase="installed user unit"
+cmp onedrive-linux.service "$HOME/.config/systemd/user/onedrive-linux.service"
+grep -Fxq 'ExecStart=%h/.local/bin/onedrive-daemon' onedrive-linux.service
 phase="launcher and CLI checks"
 grep -Fxq "Exec=$bin/onedrive-flyout" "$share/applications/onedrive-linux.desktop"
 grep -Fxq "Exec=$bin/odctl sync %f" "$share/kio/servicemenus/onedrive.desktop"
@@ -66,6 +69,10 @@ trap 'kill "$daemon" 2>/dev/null || true' EXIT
 for attempt in {1..100}; do
     if "$bin/odctl" status >/dev/null 2>&1; then
         test -d "$HOME/smoke-sync"
+        phase="aggregate diagnostics"
+        metrics=$("$bin/odctl" metrics)
+        [[ $metrics == $'items=0\ninodes=0\ncache_files=0\ncache_bytes=0\npending_uploads=0\ndelta_polls='* ]]
+        [[ ${metrics##*=} =~ ^[0-9]+$ ]]
         phase="daemon shutdown"
         kill -TERM "$daemon"
         wait "$daemon"

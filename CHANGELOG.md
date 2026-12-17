@@ -25,6 +25,10 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ### Fixed
 
+- The installer uses the packaged systemd unit and checks login startup
+  and current service activity separately. Files-only installs leave the
+  user manager alone.
+
 - Incomplete OneDrive listings no longer trigger deletion reconciliation.
   Failed sync batches retry from the last valid checkpoint. Full local sync
   releases idle transfer locks after successful polls.

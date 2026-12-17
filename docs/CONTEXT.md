@@ -298,6 +298,11 @@ before invoking `fusermount3`. Foreign, unmarked, active, nested or stacked
 mounts stop startup before directory preparation. A crash leaves recovery
 to the next start instead of running a path-based unmount from a panic hook.
 
+The archive installer uses the shipped systemd user unit and checks
+enablement and activation separately. A failed check leaves installed files
+in place. Inspect the user manager before retrying startup. Files-only
+installation skips manager operations and preserves existing enablement.
+
 Tray startup failure is non-fatal in a headless environment. D-Bus failure is
 logged; the sync daemon can continue, but `odctl` and the UIs cannot control it.
 

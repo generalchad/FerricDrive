@@ -72,7 +72,11 @@ temporary home and runtime directory, a private session bus and a stub for
 `systemctl`. It compares installed binaries and icons with the archive, checks
 the service and desktop commands and verifies the release tag with
 `odctl --version`. The daemon starts in full local sync mode with an offline
-test configuration. It must answer `odctl status` and exit cleanly on SIGTERM.
+test configuration. It must answer `odctl status` and `odctl metrics` and exit
+cleanly on SIGTERM. Offline installer tests exercise a checksummed fixture
+upgrade, rejection before replacement, service failure and ordinary uninstall.
+Record [session acceptance](docs/PLATFORMS.md#session-acceptance) for each
+desktop included in a support claim.
 
 A failure blocks publication. Fix the build or installer and rerun the full
 build command. Published downloads, live sign-in, systemd activation and the
@@ -86,7 +90,8 @@ graphical desktop still require the clean-account checks above.
 2. checks the tag or dispatch input against the workspace version;
 3. builds the workspace in release mode;
 4. stages `onedrive-daemon`, `odctl`, and `onedrive-flyout`;
-5. includes the service, installer, README, assets, and Dolphin extension;
+5. includes the service, installer, README, offline guides, license, integrity
+   policy, assets and Dolphin extension;
 6. creates an `onedrive-linux-<tag>-x86_64` tarball and SHA-256 checksum;
 7. smoke-tests the archive and publishes that archive and its checksum to
    the GitHub Release only on success.

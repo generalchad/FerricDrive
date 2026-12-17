@@ -58,6 +58,18 @@ skip on a host without `/dev/fuse`; CI refuses that skip.
 
 ## 4. Logs and process state
 
+Inspect service activity and login startup independently. An enabled unit
+can fail at startup. An active unit can be disabled for future logins.
+
+```bash
+systemctl --user show onedrive-linux.service -p LoadState -p ActiveState -p UnitFileState
+```
+
+Expect loaded, active and enabled after a service install. If the user
+manager was unavailable during installation, return to the desktop user's
+login session and follow the [startup steps](../README.md#run). Confirm
+that `odctl status` answers even when no tray icon appears.
+
 ```bash
 systemctl --user status onedrive-linux.service
 journalctl --user -u onedrive-linux.service -f
@@ -100,6 +112,18 @@ Pin, unpin, and force-sync D-Bus methods currently acknowledge queued work;
 they do not wait for completion. Check `odctl status` or the flyout afterward.
 
 ## 6. Files On-Demand diagnostics
+
+As the desktop user, check the helper and device permissions first.
+
+```bash
+fusermount3 --version
+test -c /dev/fuse && test -r /dev/fuse && test -w /dev/fuse && echo "FUSE device accessible"
+```
+
+Expect version 3 and a confirmation line. If either is missing, check the
+distribution's FUSE 3 package and device access policy. In a container
+check whether the host provides FUSE. Do not run the daemon as root,
+change global device permissions or enable `allow_other` to bypass a failure.
 
 Check the mount:
 
