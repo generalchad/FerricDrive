@@ -113,7 +113,8 @@ PID recovery and a disconnected FerricDrive mount after a process exits.
 database and token failures. Automated tests exercise a mixed backlog after
 restart, multi-page replay after SQLite failure, interrupted full listings
 after a 410, lock cleanup and offline/reconnect polling. Sustained real-drive,
-sleep/resume and FUSE acceptance remain open under O.
+sleep/resume and FUSE acceptance remain open under O. Use `odctl metrics`
+to compare aggregate counts across runs.
 
 ### M7 - Broad platform/install support
 

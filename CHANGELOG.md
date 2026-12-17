@@ -8,6 +8,10 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ### Added
 
+- `odctl metrics` reports item, inode, cache, upload and poll counts without
+  listing files or accounts. The flyout keeps receiving activity after large
+  bursts of changes.
+
 - `odctl failed-uploads` lists stopped uploads. `odctl recover-upload`
   saves a local copy without overwriting an existing file or contacting OneDrive.
 

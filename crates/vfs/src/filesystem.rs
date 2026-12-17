@@ -17,7 +17,7 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::SystemTime,
 };
@@ -69,6 +69,23 @@ struct SymlinkEntry {
     lookups: u64,
 }
 
+/// Observe the mount without keeping either inode table alive after unmount.
+pub struct InodeCounts {
+    items: Weak<RwLock<BTreeMap<u64, InodeEntry>>>,
+    symlinks: Weak<RwLock<BTreeMap<u64, SymlinkEntry>>>,
+}
+
+impl InodeCounts {
+    pub async fn total(&self) -> u64 {
+        let (Some(items), Some(symlinks)) = (self.items.upgrade(), self.symlinks.upgrade()) else {
+            return 0;
+        };
+        let files = items.read().await.len();
+        let links = symlinks.read().await.len();
+        (files + links) as u64
+    }
+}
+
 pub struct OneDriveFS {
     db: Arc<Database>,
     graph: Arc<GraphClient>,
@@ -108,7 +125,7 @@ pub struct OneDriveFS {
     /// Stored in an RwLock so it can be refreshed after the initial delta sync populates the DB.
     root_drive_id: RwLock<String>,
     /// inode → SymlinkEntry for local-only symlinks
-    symlink_inodes: RwLock<BTreeMap<u64, SymlinkEntry>>,
+    symlink_inodes: Arc<RwLock<BTreeMap<u64, SymlinkEntry>>>,
     /// (parent_inode, name) → symlink inode for fast lookup
     symlink_lookup: RwLock<BTreeMap<(u64, String), u64>>,
     /// Edits waiting out their quiet period before upload.
@@ -161,11 +178,18 @@ impl OneDriveFS {
             sync_dir,
             cache_dir,
             root_drive_id: RwLock::new(root_drive_id),
-            symlink_inodes: RwLock::new(BTreeMap::new()),
+            symlink_inodes: Arc::new(RwLock::new(BTreeMap::new())),
             symlink_lookup: RwLock::new(BTreeMap::new()),
             pending: Arc::new(crate::pending::PendingUploads::new()),
             upload_debounce,
         })
+    }
+
+    pub fn inode_counts(&self) -> InodeCounts {
+        InodeCounts {
+            items: Arc::downgrade(&self.inodes),
+            symlinks: Arc::downgrade(&self.symlink_inodes),
+        }
     }
 
     pub fn with_sync_folders(mut self, folders: Vec<String>) -> Self {
@@ -1882,4 +1906,45 @@ mod xattr_reply_tests {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn inode_metrics_follow_lookups_and_forgets_without_retaining_the_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(&tmp.path().join("test.db")).unwrap());
+    let auth = graph_client::AuthManager::for_tests(
+        graph_client::auth::TokenSet {
+            access_token: String::new(),
+            refresh_token: None,
+            expires_at: chrono::Utc::now(),
+            token_type: String::new(),
+            scope: String::new(),
+        },
+        tmp.path().join("unused"),
+    );
+    let fs = OneDriveFS::new(
+        db,
+        Arc::new(GraphClient::new(Arc::new(auth))),
+        tmp.path().join("mount"),
+        tmp.path().join("cache"),
+        vec![],
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    let counts = fs.inode_counts();
+    for n in 0..2048 {
+        let id = n.to_string();
+        let ino = fs.get_or_create_inode(&id).await;
+        assert_eq!(fs.get_or_create_inode(&id).await, ino);
+        let link = fs.get_or_create_symlink_inode(1, &id, "target").await;
+        fs.forget(Request::default(), ino, 1).await;
+        assert_eq!(counts.total().await, 2);
+        fs.forget(Request::default(), ino, 1).await;
+        fs.forget(Request::default(), link, 1).await;
+        assert_eq!(counts.total().await, 0);
+    }
+    fs.get_or_create_inode("last").await;
+    drop(fs);
+    assert_eq!(counts.total().await, 0);
 }

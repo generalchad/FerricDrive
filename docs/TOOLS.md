@@ -70,6 +70,17 @@ reviewing them.
 
 ## 5. D-Bus
 
+Run `odctl metrics` before and after a workload. It prints numeric
+`key=value` lines. Compare tracked items and pending uploads across restarts.
+Inodes count the live file, directory and symlink entries excluding the mount
+root. Cache counts include regular files and their logical bytes. Both are
+zero in full local sync. The poll counter resets on restart and includes
+failed passes. Pages and HTTP retries do not increment it separately.
+
+This command scans cache metadata on demand. Avoid polling rapidly on a large
+cache. The counts can change during collection. On failure check the daemon
+version and cache access, then retry. Older daemons still support `odctl status`.
+
 The daemon exports:
 
 - bus name: `com.onedrive.linux1`

@@ -308,6 +308,12 @@ The daemon claims `com.onedrive.linux1` at `/com/onedrive/linux1`, interface
 items, recent activity, progress, quota, cache, pin/conflict lists, folder
 selection data, authentication state, and control methods.
 
+The additive `GetMetrics` method returns a fixed tuple of unsigned counts
+from SQLite, the live inode tables, cache metadata and a process-local poll
+counter. It makes no Graph requests. The activity collector subscribes before
+polling starts, discards stale progress on lag or failure and resumes with
+the surviving events. Recent activity remains limited to 20 distinct paths.
+
 Large list operations are bounded or represented as aggregate counts so polling
 the tray/flyout does not send the full item table over D-Bus. Pin/unpin and
 force-sync spawn work and return immediately; callers must observe later state

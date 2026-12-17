@@ -27,6 +27,7 @@ impl SyncEngine {
     }
 
     pub(super) async fn run_delta_sync(&self) -> anyhow::Result<()> {
+        self.delta_polls.fetch_add(1, Ordering::Relaxed);
         info!("Delta sync: fetching drive root");
         let root = self.graph.get_drive_root().await?;
         let folder_id = root.id.clone();

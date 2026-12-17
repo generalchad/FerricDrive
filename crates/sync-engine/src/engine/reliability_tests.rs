@@ -53,6 +53,7 @@ async fn offline_poll_preserves_cursor_then_resumes_on_the_same_endpoint() {
         }
         assert_eq!(sync.db.get_delta_link("root").await.unwrap(), Some(next));
         worker.abort();
+        assert_eq!(sync.delta_polls(), 2);
     })
     .await
     .unwrap();
@@ -196,6 +197,8 @@ async fn restart_drains_large_mixed_backlog_in_bounded_passes() {
             assert!(first.db.close_edit(&id).await.unwrap());
         }
     }
+    assert_eq!(first.item_and_queue_counts().await.unwrap(), (513, 513));
+    assert_eq!(first.cache_counts().await.unwrap().0, 513);
     assert!(first.db.due_uploads(COUNT).await.unwrap().is_empty());
     drop(first);
     let sync = engine(temp.path(), &server.uri());
@@ -223,6 +226,7 @@ async fn restart_drains_large_mixed_backlog_in_bounded_passes() {
     sync.drain_upload_queue().await;
     sync.cleanup_cache().await;
     assert!(sync.item_locks.is_empty());
+    assert_eq!(sync.item_and_queue_counts().await.unwrap(), (513, 0));
     let stopped = sync.failed_uploads(0).await.unwrap();
     assert_eq!(stopped.len(), 9);
     for (id, name, _) in stopped {

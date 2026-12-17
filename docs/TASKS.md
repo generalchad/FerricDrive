@@ -91,10 +91,12 @@ workflow integration.
 **Done when:** docs and CI identify tested distributions, desktop tray
 implementations, systemd requirements, and supported FUSE/KDE versions.
 
-### P4. Make long-running metrics observable
+### P4. Validate long-running metrics on real drives
 
-**Done when:** item, inode, cache, queue, and Graph-poll counts can be inspected
-without exposing account data, and tests bound any growth mechanism.
+[Aggregate metrics](TOOLS.md#5-d-bus) are implemented. During O, record
+counts before and after repeated directory walks, edits, reconnect and
+restart. Check that the backlog drains, inode counts settle after forget,
+and protected cache contents survive. Investigate sustained growth.
 
 ## O. Ongoing acceptance
 

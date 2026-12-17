@@ -211,6 +211,7 @@ the local copy for review. It may be incomplete.
 ```bash
 odctl status
 odctl status --all
+odctl metrics
 odctl pause
 odctl resume
 
@@ -225,6 +226,9 @@ odctl config
 # Upload a specific local file:
 odctl sync ~/OneDrive/Documents/report.docx
 ```
+
+Use `odctl metrics` for a [path-free snapshot](docs/TOOLS.md#5-d-bus) of
+drive size, inode use, cache, upload backlog and polling activity.
 
 Pin, unpin, and sync requests are acknowledged after background work is queued;
 use `odctl status` or the flyout to observe completion. `odctl sync PATH`

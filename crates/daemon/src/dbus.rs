@@ -14,6 +14,7 @@ pub type ProgressText = Arc<Mutex<String>>;
 
 pub struct OneDriveInterface {
     pub engine: Arc<SyncEngine>,
+    pub inodes: Option<vfs::filesystem::InodeCounts>,
     pub recent: RecentBuffer,
     pub needs_auth: Arc<std::sync::atomic::AtomicBool>,
     pub progress: ProgressText,
@@ -32,6 +33,32 @@ impl OneDriveInterface {
         self.engine.resume().await;
         info!("D-Bus: Resume");
         Ok(())
+    }
+
+    /// Fixed-width and account-free. Do not include row data or raw I/O errors.
+    async fn get_metrics(&self) -> zbus::fdo::Result<(u64, u64, u64, u64, u64, u64)> {
+        let (items, queued) = self
+            .engine
+            .item_and_queue_counts()
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("Cannot count sync records".into()))?;
+        let (files, bytes) = self
+            .engine
+            .cache_counts()
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("Cannot inspect cache".into()))?;
+        let inodes = match &self.inodes {
+            Some(tables) => tables.total().await,
+            None => 0,
+        };
+        Ok((
+            items,
+            inodes,
+            files,
+            bytes,
+            queued,
+            self.engine.delta_polls(),
+        ))
     }
 
     async fn get_status(&self) -> zbus::fdo::Result<Vec<(String, String)>> {
@@ -221,6 +248,7 @@ pub async fn export_dbus(
     recent: RecentBuffer,
     needs_auth: Arc<std::sync::atomic::AtomicBool>,
     progress: ProgressText,
+    inodes: Option<vfs::filesystem::InodeCounts>,
 ) -> anyhow::Result<Connection> {
     // The interface reaches Graph only through this cache.
     let quota = crate::quota::QuotaCache::new(graph);
@@ -230,6 +258,7 @@ pub async fn export_dbus(
             "/com/onedrive/linux1",
             OneDriveInterface {
                 engine,
+                inodes,
                 recent,
                 needs_auth,
                 progress,
@@ -287,6 +316,7 @@ mod tests {
         (
             OneDriveInterface {
                 engine: Arc::new(engine),
+                inodes: None,
                 recent: Default::default(),
                 needs_auth: Default::default(),
                 progress: Default::default(),
@@ -294,6 +324,18 @@ mod tests {
             },
             db,
         )
+    }
+
+    #[tokio::test]
+    async fn metrics_count_only_regular_files_and_report_unavailable_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (api, _) = interface(tmp.path());
+        assert!(api.get_metrics().await.is_err());
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(cache.join("subdir")).unwrap();
+        std::fs::write(cache.join("private"), b"mock").unwrap();
+        std::os::unix::fs::symlink("private", cache.join("link")).unwrap();
+        assert_eq!(api.get_metrics().await.unwrap(), (0, 0, 1, 4, 0, 0));
     }
 
     #[tokio::test]

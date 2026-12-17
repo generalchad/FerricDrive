@@ -40,17 +40,35 @@ impl SyncEngine {
 
     /// Bytes currently held by the on-demand cache.
     pub async fn cache_usage(&self) -> u64 {
-        let Some(cache_dir) = &self.cache_dir else {
-            return 0;
+        self.cache_counts()
+            .await
+            .map(|(_, bytes)| bytes)
+            .unwrap_or_default()
+    }
+
+    /// Count regular files and logical bytes without loading names into memory.
+    pub async fn cache_counts(&self) -> anyhow::Result<(u64, u64)> {
+        let Some(dir) = self.cache_dir.clone() else {
+            return Ok((0, 0));
         };
-        let Ok(dir) = std::fs::read_dir(cache_dir) else {
-            return 0;
-        };
-        dir.flatten()
-            .filter_map(|e| e.metadata().ok())
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
-            .sum()
+        tokio::task::spawn_blocking(move || {
+            let mut count = 0;
+            let mut bytes = 0u64;
+            for entry in std::fs::read_dir(dir)? {
+                let meta = match entry?.metadata() {
+                    Ok(meta) => meta,
+                    // A concurrent eviction or rename is normal.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if meta.is_file() {
+                    count += 1;
+                    bytes = bytes.saturating_add(meta.len());
+                }
+            }
+            Ok((count, bytes))
+        })
+        .await?
     }
 
     /// Evict everything that can be evicted, right now.

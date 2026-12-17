@@ -258,6 +258,8 @@ async fn edit_through_the_mount_reaches_onedrive() {
     .await
     .expect("build filesystem");
 
+    let inodes = fs.inode_counts();
+    assert_eq!(inodes.total().await, 0);
     let pending = fs.pending_uploads();
     let mount_handle = match fuse3::raw::Session::new(fuse3::MountOptions::default())
         .mount_with_unprivileged(fs, &mountpoint)
@@ -326,8 +328,10 @@ async fn edit_through_the_mount_reaches_onedrive() {
     } else {
         None
     };
+    let tracked = inodes.total().await;
     let _ = mount_handle.unmount().await;
     result.expect("filesystem operations through the mount");
+    assert_eq!(tracked, 1);
 
     let upload = upload.unwrap();
     assert_eq!(

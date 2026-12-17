@@ -17,7 +17,7 @@ use std::{
     path::Path,
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Instant,
@@ -43,6 +43,7 @@ pub struct SyncEngine {
     auth: Arc<AuthManager>,
     event_tx: broadcast::Sender<SyncEvent>,
     paused: Arc<RwLock<bool>>,
+    delta_polls: AtomicU64,
     /// Cache directory for on-demand file storage (outside the FUSE mountpoint).
     cache_dir: Option<std::path::PathBuf>,
     /// Per-item locks to prevent concurrent downloads/uploads of the same file.
@@ -65,11 +66,21 @@ impl SyncEngine {
             graph,
             auth,
             event_tx,
+            delta_polls: AtomicU64::new(0),
             paused: Arc::new(RwLock::new(false)),
             cache_dir,
             item_locks: Arc::new(DashMap::new()),
         };
         (engine, event_rx)
+    }
+
+    /// Count logical passes, including failures. Pagination and retries are internal.
+    pub fn delta_polls(&self) -> u64 {
+        self.delta_polls.load(Ordering::Relaxed)
+    }
+
+    pub async fn item_and_queue_counts(&self) -> anyhow::Result<(u64, u64)> {
+        self.db.item_and_queue_counts().await
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SyncEvent> {

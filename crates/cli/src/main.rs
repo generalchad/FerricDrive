@@ -13,6 +13,7 @@ use zbus::{proxy, Connection};
 trait OneDriveControl {
     async fn pause(&self) -> zbus::Result<()>;
     async fn resume(&self) -> zbus::Result<()>;
+    async fn get_metrics(&self) -> zbus::Result<(u64, u64, u64, u64, u64, u64)>;
     async fn get_status(&self) -> zbus::Result<Vec<(String, String)>>;
     async fn get_state_counts(&self) -> zbus::Result<Vec<(String, u32)>>;
     async fn get_attention_items(&self, limit: u32) -> zbus::Result<Vec<(String, String)>>;
@@ -52,6 +53,9 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+
+    /// Show aggregate sync and cache counts without paths or account details
+    Metrics,
 
     /// Pause sync
     Pause,
@@ -129,6 +133,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Status { all } => cmd_status(all).await,
         Command::PinStatus { path } => cmd_pin_status(path).await,
+        Command::Metrics => cmd_metrics().await,
         Command::Pause => cmd_pause().await,
         Command::Resume => cmd_resume().await,
         Command::Sync { path } => cmd_sync(path).await,
@@ -184,6 +189,19 @@ impl Style {
     fn bold(&self, t: &str) -> String {
         self.paint("1", t)
     }
+}
+
+async fn cmd_metrics() -> Result<()> {
+    let conn = Connection::session()
+        .await
+        .context("connect to D-Bus session bus")?;
+    let proxy = make_proxy(&conn).await?;
+    let (items, inodes, files, bytes, queued, polls) = proxy
+        .get_metrics()
+        .await
+        .context("GetMetrics failed, check that the running daemon supports metrics")?;
+    println!("items={items}\ninodes={inodes}\ncache_files={files}\ncache_bytes={bytes}\npending_uploads={queued}\ndelta_polls={polls}");
+    Ok(())
 }
 
 async fn cmd_status(all: bool) -> Result<()> {
@@ -609,6 +627,15 @@ fn config_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_never_takes_a_path() {
+        assert!(matches!(
+            Cli::try_parse_from(["odctl", "metrics"]).unwrap().command,
+            Command::Metrics
+        ));
+        assert!(Cli::try_parse_from(["odctl", "metrics", "path"]).is_err());
+    }
 
     #[test]
     fn sync_requires_one_existing_file() {

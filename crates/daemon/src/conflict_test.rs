@@ -88,6 +88,7 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
     .await
     .unwrap();
     let pending = fs.pending_uploads();
+    let inodes = Some(fs.inode_counts());
     let handle = Session::new(vfs::mount_options())
         .mount_with_unprivileged(fs, &mount)
         .await
@@ -129,6 +130,7 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
     engine.handle_delta(vec![change("remote")]).await.unwrap();
 
     let api = dbus::OneDriveInterface {
+        inodes,
         engine: engine.clone(),
         recent: Default::default(),
         needs_auth: Default::default(),
@@ -153,6 +155,9 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
     )
     .await
     .unwrap();
+    let metrics: (u64, u64, u64, u64, u64, u64) = proxy.call("GetMetrics", &()).await.unwrap();
+    assert_eq!(metrics.0, 1);
+    assert_eq!(metrics.4, 0);
     let conflicts: Vec<(String, String)> = proxy.call("GetConflicts", &()).await.unwrap();
     assert_eq!(conflicts.len(), 1);
     assert_eq!(PathBuf::from(&conflicts[0].0), doc);

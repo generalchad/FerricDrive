@@ -104,6 +104,19 @@ async fn main() -> Result<()> {
     );
     let engine = Arc::new(engine);
 
+    // ── Recent-activity collector ──────────────────────────────────────────────
+    // Feed a rolling buffer from sync events so the flyout can show activity
+    // without the engine knowing anything about UIs.
+    let recent: dbus::RecentBuffer = Arc::new(parking_lot::Mutex::new(Default::default()));
+    let needs_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress: dbus::ProgressText = Arc::new(parking_lot::Mutex::new(String::new()));
+    tokio::spawn(collect_activity(
+        engine.subscribe(),
+        recent.clone(),
+        needs_auth.clone(),
+        progress.clone(),
+    ));
+
     Arc::clone(&engine)
         .start()
         .await
@@ -113,6 +126,7 @@ async fn main() -> Result<()> {
     // Taken before the session consumes the filesystem, so shutdown can flush
     // whatever is still waiting out its debounce.
     let mut pending_uploads = None;
+    let mut inodes = None;
     let mount_handle = if config.on_demand {
         let target = config.sync_dir.clone();
         tokio::task::spawn_blocking(move || vfs::prepare_mountpoint(&target))
@@ -132,6 +146,7 @@ async fn main() -> Result<()> {
         .await
         .context("create FUSE filesystem")?
         .with_sync_folders(config.sync_folders.clone());
+        inodes = Some(fs.inode_counts());
         pending_uploads = Some(fs.pending_uploads());
         if config.upload_debounce_secs > 0 {
             info!(
@@ -158,54 +173,6 @@ async fn main() -> Result<()> {
         error!("Tray failed to start (OK in headless environments): {e}");
     }
 
-    // ── Recent-activity collector ──────────────────────────────────────────────
-    // Feed a rolling buffer from sync events so the flyout can show activity
-    // without the engine knowing anything about UIs.
-    let recent: dbus::RecentBuffer = Arc::new(parking_lot::Mutex::new(Default::default()));
-    let needs_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let progress: dbus::ProgressText = Arc::new(parking_lot::Mutex::new(String::new()));
-    {
-        use std::sync::atomic::Ordering;
-        let mut rx = engine.subscribe();
-        let recent = Arc::clone(&recent);
-        let needs_auth = Arc::clone(&needs_auth);
-        let progress = Arc::clone(&progress);
-        tokio::spawn(async move {
-            while let Ok(event) = rx.recv().await {
-                match event {
-                    sync_engine::SyncEvent::SyncProgress(msg) => {
-                        *progress.lock() = msg;
-                    }
-                    sync_engine::SyncEvent::SyncCompleted => {
-                        progress.lock().clear();
-                    }
-                    sync_engine::SyncEvent::ItemStateChanged { path, state } => {
-                        let mut buf = recent.lock();
-                        let entry = (
-                            path.to_string_lossy().to_string(),
-                            state.to_string(),
-                            chrono::Utc::now().timestamp(),
-                        );
-                        buf.retain(|(p, _, _)| p != &entry.0);
-                        buf.push_back(entry);
-                        while buf.len() > 20 {
-                            buf.pop_front();
-                        }
-                    }
-                    sync_engine::SyncEvent::AuthRequired => {
-                        needs_auth.store(true, Ordering::Relaxed);
-                    }
-                    // A successful re-auth resumes sync.
-                    sync_engine::SyncEvent::Resumed | sync_engine::SyncEvent::SyncStarted => {
-                        needs_auth.store(false, Ordering::Relaxed);
-                        progress.lock().clear();
-                    }
-                    _ => {}
-                }
-            }
-        });
-    }
-
     // ── D-Bus ──────────────────────────────────────────────────────────────────
     let _dbus_conn = match dbus::export_dbus(
         Arc::clone(&engine),
@@ -213,6 +180,7 @@ async fn main() -> Result<()> {
         Arc::clone(&recent),
         Arc::clone(&needs_auth),
         Arc::clone(&progress),
+        inodes,
     )
     .await
     {
@@ -297,3 +265,80 @@ fn db_path() -> PathBuf {
 
 #[cfg(test)]
 mod conflict_test;
+
+async fn collect_activity(
+    mut rx: tokio::sync::broadcast::Receiver<sync_engine::SyncEvent>,
+    recent: dbus::RecentBuffer,
+    needs_auth: Arc<std::sync::atomic::AtomicBool>,
+    progress: dbus::ProgressText,
+) {
+    use std::sync::atomic::Ordering;
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        let event = match rx.recv().await {
+            Ok(event) => event,
+            Err(RecvError::Lagged(_)) => {
+                progress.lock().clear();
+                continue;
+            }
+            Err(RecvError::Closed) => break,
+        };
+        match event {
+            sync_engine::SyncEvent::SyncProgress(msg) => {
+                *progress.lock() = msg;
+            }
+            sync_engine::SyncEvent::SyncCompleted
+            | sync_engine::SyncEvent::Error(_)
+            | sync_engine::SyncEvent::Offline
+            | sync_engine::SyncEvent::AuthRequired => {
+                progress.lock().clear();
+                if matches!(event, sync_engine::SyncEvent::AuthRequired) {
+                    needs_auth.store(true, Ordering::Relaxed);
+                }
+            }
+            sync_engine::SyncEvent::ItemStateChanged { path, state } => {
+                let mut buf = recent.lock();
+                let entry = (
+                    path.to_string_lossy().to_string(),
+                    state.to_string(),
+                    chrono::Utc::now().timestamp(),
+                );
+                buf.retain(|(p, _, _)| p != &entry.0);
+                buf.push_back(entry);
+                while buf.len() > 20 {
+                    buf.pop_front();
+                }
+            }
+            // A successful re-auth resumes sync.
+            sync_engine::SyncEvent::Resumed | sync_engine::SyncEvent::SyncStarted => {
+                needs_auth.store(false, Ordering::Relaxed);
+                progress.lock().clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn activity_recovers_from_a_burst_and_remains_bounded() {
+    use sync_engine::{SyncEvent, SyncState};
+    let (tx, rx) = tokio::sync::broadcast::channel(32);
+    for n in 0..1000 {
+        tx.send(SyncEvent::ItemStateChanged {
+            path: PathBuf::from(n.to_string()),
+            state: SyncState::CloudOnly,
+        })
+        .unwrap();
+    }
+    tx.send(SyncEvent::SyncProgress("fetching".into())).unwrap();
+    tx.send(SyncEvent::AuthRequired).unwrap();
+    drop(tx);
+    let recent = dbus::RecentBuffer::default();
+    let progress = dbus::ProgressText::default();
+    let auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    collect_activity(rx, recent.clone(), auth.clone(), progress.clone()).await;
+    assert!(auth.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(progress.lock().is_empty());
+    assert_eq!(recent.lock().len(), 20);
+    assert_eq!(recent.lock().back().unwrap().0, "999");
+}

@@ -886,6 +886,17 @@ impl Database {
         .await
     }
 
+    pub(crate) async fn item_and_queue_counts(&self) -> Result<(u64, u64)> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM items), (SELECT COUNT(*) FROM upload_queue)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+            )?)
+        })
+        .await
+    }
+
     /// Number of uploads still waiting, for status reporting.
     pub async fn pending_upload_count(&self) -> Result<usize> {
         self.with_conn(move |conn| {
