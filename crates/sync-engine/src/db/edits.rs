@@ -4,6 +4,13 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
+fn remove_file_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.map_err(Into::into),
+    }
+}
+
 impl Database {
     pub(super) fn migrate_v3(conn: &Connection) -> Result<()> {
         conn.execute_batch(
@@ -238,10 +245,7 @@ impl Database {
             tx.execute("DELETE FROM local_modes WHERE item_id=?1", [&target.id])?;
             // Only the clean, recoverable cache may be discarded. A failed
             // commit leaves the original row available for rehydration.
-            match std::fs::remove_file(cache.join(&target.id)) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                result => result?,
-            }
+            remove_file_if_present(&cache.join(&target.id))?;
             tx.commit()?;
             Ok(true)
         }).await
