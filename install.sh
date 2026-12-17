@@ -63,6 +63,8 @@ ok()   { printf '\033[1;32m ✓ \033[0m%s\n' "$*"; }
 warn() { printf '\033[1;33m ! \033[0m%s\n' "$*"; }
 die()  { printf '\033[1;31m ✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
+curl_https() { curl --proto '=https' --proto-redir '=https' "$@"; }
+
 # ── Uninstall ────────────────────────────────────────────────────────────────
 if [ "$UNINSTALL" = 1 ]; then
     say "Uninstalling OneDrive for Linux…"
@@ -116,7 +118,7 @@ else
         # Capture first, then parse: piping into an early-exiting reader
         # (grep -m1 / head) SIGPIPEs curl, and with `set -e -o pipefail` that
         # aborts the whole script mid-download.
-        release_json=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest") \
+        release_json=$(curl_https -fsSL "https://api.github.com/repos/$REPO/releases/latest") \
             || die "Could not reach GitHub to look up the latest release."
         VERSION=$(printf '%s' "$release_json" \
             | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -129,9 +131,9 @@ else
     trap 'rm -rf "$TMP"' EXIT
     TARBALL="onedrive-linux-$VERSION-x86_64.tar.gz"
     BASE="https://github.com/$REPO/releases/download/$VERSION"
-    curl -fSL --progress-bar -o "$TMP/$TARBALL" "$BASE/$TARBALL"
-    curl -fsSL -o "$TMP/$TARBALL.sha256" "$BASE/$TARBALL.sha256"
-    curl -fsSL -o "$TMP/$TARBALL.sigstore.json" "$BASE/$TARBALL.sigstore.json"
+    curl_https -fSL --progress-bar -o "$TMP/$TARBALL" "$BASE/$TARBALL"
+    curl_https -fsSL -o "$TMP/$TARBALL.sha256" "$BASE/$TARBALL.sha256"
+    curl_https -fsSL -o "$TMP/$TARBALL.sigstore.json" "$BASE/$TARBALL.sigstore.json"
     say "Verifying Sigstore signature…"
     identity_regex="^https://github\\.com/generalchad/FerricDrive/\\.github/workflows/release\\.yml@refs/(tags/${VERSION//./\\.}|heads/main)$"
     if ! cosign verify-blob "$TMP/$TARBALL" \

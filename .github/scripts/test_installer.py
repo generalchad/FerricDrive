@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -43,6 +44,7 @@ class InstallerTests(unittest.TestCase):
         for name in ("fusermount3", "systemctl", "gtk-update-icon-cache", "update-desktop-database"):
             self.stub(name, "exit 0")
         self.stub("curl", """
+printf '%s\\n' "$*" >> "$FIXTURE/curl_args"
 url=${!#}
 echo "$url" >> "$FIXTURE/requests"
 if [[ "$url" == "$LATEST" ]]; then
@@ -117,6 +119,15 @@ printf '%s\\n' "$@" >> "$FIXTURE/cosign_args"
 
     def test_pinned(self):
         self.assertEqual(self.install("--version", TAG), [URL, URL + ".sha256", URL + ".sigstore.json"])
+
+    def test_remote_requests_restrict_redirects_to_https(self):
+        self.install()
+        requests = (self.root / "curl_args").read_text().splitlines()
+        self.assertEqual(len(requests), 4)
+        for request in requests:
+            args = shlex.split(request)
+            self.assertEqual(args[args.index("--proto") + 1], "=https")
+            self.assertEqual(args[args.index("--proto-redir") + 1], "=https")
 
     def test_local_never_downloads(self):
         self.assertEqual(self.install("--local"), [])

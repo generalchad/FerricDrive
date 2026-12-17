@@ -341,8 +341,9 @@ reply acknowledges the request. Later success or failure appears in activity.
 - The published `v0.16.0` release predates signing. The release workflow signs
   subsequent archives with Sigstore keyless identity and publishes a bundle.
   Remote installs require Cosign and reject missing or invalid signatures and
-  mismatched checksums before extraction. `install.sh --local` remains for
-  trusted local builds.
+  mismatched checksums before extraction. Release discovery and downloads
+  reject redirects to non-HTTPS URLs. `install.sh --local` remains for trusted
+  local builds.
 - Desktop integration varies by distribution and StatusNotifier implementation.
 - Real-account, long-running, offline/reconnect, and large-drive validation is
   still an ongoing acceptance activity.
