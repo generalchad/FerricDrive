@@ -72,8 +72,11 @@ work exists. Historical completed notes remain in `DEVLOG.md`.
 
 ### R1. Verify the first published FerricDrive release
 
-The installer targets FerricDrive and the offline tests pass against a
-fixture. The public release list was empty during verification.
+Verified `v0.16.0` from commit `ded7d95aab4b6b4466342a58aaf1a4c096043606`
+on 2026-12-16. The published `onedrive-linux-v0.16.0-x86_64.tar.gz` and
+`.sha256` assets passed checksum validation. Isolated `--no-service` installs
+using both `--version v0.16.0` and latest-release discovery downloaded the
+archive from `generalchad/FerricDrive` and reported `odctl v0.16.0`.
 
 **Done when** a clean test user can install a published tag and the latest
 release using the steps in `RELEASING.md`. Record the tag and asset names.

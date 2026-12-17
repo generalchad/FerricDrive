@@ -100,7 +100,8 @@ validates tags and produces checksums. Offline installer tests verify the
 FerricDrive URLs and archive checksums. CI and the release workflow install
 the built archive in a temporary home and exercise daemon startup, CLI
 status and shutdown on a private session bus before publication. Live
-download acceptance and release signing remain.
+download and isolated pinned/latest installer acceptance for `v0.16.0` are
+complete. Release signing remains.
 
 ### M6 - Long-running reliability and recovery
 
