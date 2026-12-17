@@ -6,6 +6,8 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.17.0] - Unreleased
+
 ### Security
 
 - The release workflow signs archives with Sigstore keyless identity.
