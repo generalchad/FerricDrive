@@ -37,11 +37,13 @@ ONEDRIVE_REQUIRE_FUSE=1 cargo test --workspace
    required operator acceptance. Stop if any required gate is unresolved.
 7. Tag and push `vX.Y.Z`.
 8. Watch the release workflow and inspect the generated archive and checksum.
-   Confirm both appear under `generalchad/FerricDrive` on GitHub. On isolated
-   test accounts run `./install.sh --version vX.Y.Z --no-service` with the
-   published tag and `./install.sh --no-service` for latest. Confirm the
-   checksum succeeds and compare the installed binaries and icons with the
-   expected unpacked release. Record the tag, asset names and results.
+   Confirm the archive, checksum and signature bundle appear under
+   `generalchad/FerricDrive` on GitHub. On isolated test accounts run
+   `./install.sh --version vX.Y.Z --no-service` with the published tag and
+   `./install.sh --no-service` for latest. Confirm the
+   Sigstore identity and checksum checks succeed, and compare the installed
+   binaries and icons with the expected unpacked release. Record the tag, asset
+   names and results.
 9. Install and uninstall the archive on a clean test account. Check daemon,
    flyout, tray, `odctl`, sign-in, sync, pin/unpin, cache cleanup, and systemd
    startup as applicable.
@@ -86,18 +88,24 @@ graphical desktop still require the clean-account checks above.
 
 `.github/workflows/release.yml`:
 
-1. installs Rust, D-Bus, pkg-config, FUSE 3, and their development packages;
-2. checks the tag or dispatch input against the workspace version;
-3. builds the workspace in release mode;
-4. stages `onedrive-daemon`, `odctl`, and `onedrive-flyout`;
-5. includes the service, installer, README, offline guides, license, integrity
-   policy, assets and Dolphin extension;
-6. creates an `onedrive-linux-<tag>-x86_64` tarball and SHA-256 checksum;
-7. smoke-tests the archive and publishes that archive and its checksum to
-   the GitHub Release only on success.
+1. builds and smoke-tests the release archive in a read-only build job;
+2. uploads the tested archive and checksum to an isolated publish job;
+3. checks the checksum, installs a pinned Cosign version, and signs the
+   archive with GitHub Actions OIDC and Sigstore;
+4. verifies the signature against the exact release workflow identity;
+5. publishes the archive, checksum and `.sigstore.json` bundle only on success.
 
-The workflow does not sign binaries or archives. See
-[`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
+The installer requires Cosign for remote release installs and checks both
+signature and checksum before extraction. Local `--local` installation remains
+available for a trusted local build. The current published release predates
+this workflow and remains unsigned; see
+[`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) for identity and incident
+response details.
+
+The build job installs Rust, D-Bus, pkg-config, FUSE 3 and their development
+packages; checks the requested tag against the workspace version; builds and
+stages the daemon, CLI, flyout, service, installer, documentation, assets and
+Dolphin extension; and smoke-tests the archive before handoff.
 
 ## Release recovery
 

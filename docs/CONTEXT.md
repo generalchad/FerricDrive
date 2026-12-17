@@ -338,10 +338,11 @@ reply acknowledges the request. Later success or failure appears in activity.
 - Cache limits can be exceeded by protected/recent content.
 - FUSE operations surface whole-file hydration/download failure; no partial
   content is presented.
-- Release binaries are unsigned. Remote installs verify the FerricDrive
-  archive's SHA-256 manifest before installing its binaries and icons.
-  Missing releases and mismatched checksums stop installation before
-  replacing binaries. Use a known-good local build until resolved.
+- The published `v0.16.0` release predates signing. The release workflow signs
+  subsequent archives with Sigstore keyless identity and publishes a bundle.
+  Remote installs require Cosign and reject missing or invalid signatures and
+  mismatched checksums before extraction. `install.sh --local` remains for
+  trusted local builds.
 - Desktop integration varies by distribution and StatusNotifier implementation.
 - Real-account, long-running, offline/reconnect, and large-drive validation is
   still an ongoing acceptance activity.

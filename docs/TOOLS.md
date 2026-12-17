@@ -39,11 +39,13 @@ For an unpacked release directory, install locally with:
 state. The purge path is destructive and requires explicit user approval when
 an agent is asked to run it.
 
-The release workflow packages `onedrive-linux-<tag>-x86_64.tar.gz` and its
-SHA-256 checksum. Use `./install.sh --version vX.Y.Z` with a published
-FerricDrive tag. To check the download URLs and checksum handling offline,
-run `python3 -B .github/scripts/test_installer.py` from the repository root.
-It uses a temporary home, a fixture archive and a mock download command.
+The release workflow packages `onedrive-linux-<tag>-x86_64.tar.gz`, its
+SHA-256 checksum and a Sigstore signature bundle. Install Cosign before using
+`./install.sh --version vX.Y.Z` with a published FerricDrive tag; remote
+installs verify the signer identity and checksum before extraction. Local
+`--local` installs do not require Cosign. To test the download and verification
+paths offline, run `python3 -B .github/scripts/test_installer.py` from the
+repository root. It uses a temporary home, fixture assets and mocked tools.
 
 ## 3. Tests
 

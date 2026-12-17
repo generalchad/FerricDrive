@@ -107,8 +107,11 @@ For a published Linux x86-64 release, `./install.sh` selects the latest
 [FerricDrive release](https://github.com/generalchad/FerricDrive/releases).
 Use `./install.sh --version vX.Y.Z` with a published tag to pin a version.
 If no release is available, use the local checkout instructions above.
-The installer checks the archive against its SHA-256 file before extraction.
-Releases are unsigned. See [the integrity policy](CODE_SIGNING_POLICY.md).
+Remote release installs require [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+in `PATH`. The installer verifies the Sigstore signer identity and SHA-256
+checksum before extraction. `--local` remains available for a locally trusted
+build. See [the integrity policy](CODE_SIGNING_POLICY.md). The published
+`v0.16.0` release predates signing and remains unsigned.
 
 ## Configure Microsoft authentication
 

@@ -90,6 +90,9 @@ fi
 
 # ── Dependencies ─────────────────────────────────────────────────────────────
 say "Checking dependencies…"
+if [ "$LOCAL" = 0 ] && ! command -v cosign >/dev/null 2>&1; then
+    die "cosign is required to verify official releases. See https://docs.sigstore.dev/cosign/system_config/installation/."
+fi
 if ! command -v fusermount3 >/dev/null 2>&1; then
     warn "fuse3 is not installed — attempting to install it."
     if command -v pacman >/dev/null 2>&1; then sudo pacman -S --noconfirm fuse3
@@ -128,6 +131,16 @@ else
     BASE="https://github.com/$REPO/releases/download/$VERSION"
     curl -fSL --progress-bar -o "$TMP/$TARBALL" "$BASE/$TARBALL"
     curl -fsSL -o "$TMP/$TARBALL.sha256" "$BASE/$TARBALL.sha256"
+    curl -fsSL -o "$TMP/$TARBALL.sigstore.json" "$BASE/$TARBALL.sigstore.json"
+    say "Verifying Sigstore signature…"
+    identity_regex="^https://github\\.com/generalchad/FerricDrive/\\.github/workflows/release\\.yml@refs/(tags/${VERSION//./\\.}|heads/main)$"
+    if ! cosign verify-blob "$TMP/$TARBALL" \
+        --bundle "$TMP/$TARBALL.sigstore.json" \
+        --certificate-identity-regexp "$identity_regex" \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com; then
+        die "Sigstore signature verification failed — aborting."
+    fi
+    ok "Sigstore signature verified"
     say "Verifying checksum…"
     # Compare the exact manifest produced by release.yml. Never let a
     # downloaded checksum file choose which local file to verify.

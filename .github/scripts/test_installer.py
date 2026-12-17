@@ -36,6 +36,8 @@ class InstallerTests(unittest.TestCase):
             tar.add(self.dist, arcname=DIST)
         self.checksum = self.root / f"{ARCHIVE}.sha256"
         self.checksum.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {ARCHIVE}\n")
+        self.bundle = self.root / f"{ARCHIVE}.sigstore.json"
+        self.bundle.write_text("fixture signature bundle")
         self.requests = self.root / "requests"
         self.requests.touch()
         for name in ("fusermount3", "systemctl", "gtk-update-icon-cache", "update-desktop-database"):
@@ -47,9 +49,13 @@ if [[ "$url" == "$LATEST" ]]; then
     printf '{"tag_name":"%s"}' "$TAG"
     exit
 fi
-[[ "$url" == "$URL" || "$url" == "$URL.sha256" ]] || exit 1
+[[ "$url" == "$URL" || "$url" == "$URL.sha256" || "$url" == "$URL.sigstore.json" ]] || exit 1
 while [[ "$1" != -o ]]; do shift; done
 cp "$FIXTURE/${url##*/}" "$2"
+""")
+        self.stub("cosign", """
+printf '%s\\n' "$@" >> "$FIXTURE/cosign_args"
+[[ "${COSIGN_FAIL:-0}" != 1 ]]
 """)
 
     def stub(self, name, body):
@@ -57,12 +63,20 @@ cp "$FIXTURE/${url##*/}" "$2"
         tool.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
         tool.chmod(0o755)
 
-    def run_installer(self, *args, tag=TAG):
+    def run_installer(self, *args, tag=TAG, cosign_fail=False, cosign_available=True):
+        path = f"{self.root}:/usr/bin:/bin"
+        if not cosign_available:
+            path = str(self.root / "without-cosign")
+            Path(path).mkdir()
+        bash = shutil.which("bash")
+        if bash is None:
+            self.fail("bash is required to exercise the installer")
         return subprocess.run(
-            ["bash", ROOT / "install.sh", *args],
+            [bash, ROOT / "install.sh", *args],
             cwd=self.dist if "--local" in args else self.home,
-            env={"PATH": f"{self.root}:/usr/bin:/bin", "HOME": str(self.home),
-                 "FIXTURE": str(self.root), "URL": URL, "LATEST": LATEST, "TAG": tag},
+            env={"PATH": path, "HOME": str(self.home),
+                 "FIXTURE": str(self.root), "URL": URL, "LATEST": LATEST, "TAG": tag,
+                 "COSIGN_FAIL": "1" if cosign_fail else "0"},
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
         )
 
@@ -87,10 +101,22 @@ cp "$FIXTURE/${url##*/}" "$2"
         return self.requests.read_text().splitlines()
 
     def test_latest(self):
-        self.assertEqual(self.install(), [LATEST, URL, URL + ".sha256"])
+        self.assertEqual(self.install(), [LATEST, URL, URL + ".sha256", URL + ".sigstore.json"])
+        args = (self.root / "cosign_args").read_text().splitlines()
+        self.assertEqual(args[0], "verify-blob")
+        self.assertIn("--bundle", args)
+        escaped_tag = TAG.replace(".", "\\.")
+        expected_identity = (
+            "^https://github\\.com/generalchad/FerricDrive/"
+            "\\.github/workflows/release\\.yml@refs/(tags/"
+            + escaped_tag
+            + "|heads/main)$"
+        )
+        self.assertIn(expected_identity, args)
+        self.assertIn("https://token.actions.githubusercontent.com", args)
 
     def test_pinned(self):
-        self.assertEqual(self.install("--version", TAG), [URL, URL + ".sha256"])
+        self.assertEqual(self.install("--version", TAG), [URL, URL + ".sha256", URL + ".sigstore.json"])
 
     def test_local_never_downloads(self):
         self.assertEqual(self.install("--local"), [])
@@ -169,6 +195,19 @@ cp "$FIXTURE/${url##*/}" "$2"
     def test_wrong_checksum(self):
         self.checksum.write_text(f"{'0' * 64}  {ARCHIVE}\n")
         self.install(success=False)
+
+    def test_bad_signature_stops_before_installing(self):
+        result = self.run_installer("--no-service", "--version", TAG, cosign_fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Sigstore signature verification failed", result.stderr)
+        for name in BINARIES:
+            self.assertFalse((self.home / ".local/bin" / name).exists())
+
+    def test_remote_install_requires_cosign(self):
+        result = self.run_installer("--no-service", "--version", TAG, cosign_available=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cosign is required", result.stderr)
+        self.assertEqual(self.requests.read_text(), "")
 
     def test_checksum_must_cover_the_download(self):
         self.checksum.write_text(f"{hashlib.sha256(b'').hexdigest()}  /dev/null\n")

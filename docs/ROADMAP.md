@@ -35,8 +35,9 @@ for OneDrive on Linux.
 6. **OneDrive identity is retained in compatibility surfaces.** Existing
    executable, service, D-Bus, and data-directory names may outlive repository
    branding and require migration rather than an abrupt rename.
-7. **Checksums are not signatures.** Releases remain unsigned until publisher
-   identity and verification are implemented end to end.
+7. **Sign release provenance.** Sigstore keyless signatures identify the
+   GitHub release workflow; checksums remain useful for corruption detection
+   but do not establish publisher identity.
 8. **Provider and platform concerns remain independent.** OAuth, remote
    operations, and change semantics belong to provider adapters; FUSE,
    Windows Cloud Files, service lifecycle, and shell integration belong to
@@ -56,7 +57,7 @@ for OneDrive on Linux.
 | M2 - FUSE Files On-Demand | implemented; real-account acceptance ongoing |
 | M3 - Safe transfer recovery | implemented; conflict/retry edge acceptance ongoing |
 | M4 - Desktop and CLI controls | implemented |
-| M5 - Packaging and release provenance | partial |
+| M5 - Packaging and release provenance | partial; Sigstore signing implemented, first signed-release acceptance pending |
 | M6 - Long-running reliability and recovery | automated recovery coverage in place, live acceptance pending |
 | M7 - Broad platform/install support | installer and platform checks implemented, desktop and signing acceptance open |
 | M8 - Provider-independent sync core | planned |
@@ -101,7 +102,7 @@ FerricDrive URLs and archive checksums. CI and the release workflow install
 the built archive in a temporary home and exercise daemon startup, CLI
 status and shutdown on a private session bus before publication. Live
 download and isolated pinned/latest installer acceptance for `v0.16.0` are
-complete. Release signing remains.
+complete. Acceptance of the first signed release remains.
 
 ### M6 - Long-running reliability and recovery
 
@@ -205,7 +206,8 @@ acceptance. A passing automated slice does not establish overall parity.
 
 ## 6. Recommended execution order
 
-1. Verify published downloads and sign releases (R1/R4).
+1. Verify published downloads (R1) and exercise the new Sigstore signing path
+   (R4). The existing `v0.16.0` release remains unsigned.
 2. Record desktop and sustained real-account acceptance (P3/P4/O) against
    the OneDrive matrix (A1).
 3. Migrate provider/account persistence and extract the provider contract
@@ -222,7 +224,6 @@ acceptance. A passing automated slice does not establish overall parity.
   systemd, and XDG names, or preserve them indefinitely as compatibility APIs?
 - Which Linux distributions and desktop environments are a release-support
   promise rather than best-effort targets?
-- What trust/signing mechanism should protect release archives?
 - Which Windows API abstraction should own filesystem placeholders, hydration,
   and shell state while preserving the provider-independent engine?
 - Which second provider is the first implementation target, subject to

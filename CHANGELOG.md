@@ -6,6 +6,13 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- The release workflow signs archives with Sigstore keyless identity.
+  Remote installs now require Cosign and verify the release workflow identity
+  and SHA-256 checksum before extraction. Local `--local` installs are
+  unchanged.
+
 ## [0.16.0] - 2026-12-16
 
 ### Added

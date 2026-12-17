@@ -9,13 +9,16 @@ on:
         description: "Version to release (e.g. v0.1.0) — creates the tag"
         required: true
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build:
     name: Build release binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
@@ -36,12 +39,63 @@ jobs:
           REQUESTED_VERSION: ${{ github.event.inputs.version || github.ref_name }}
         run: bash .github/scripts/build_release.sh "$REQUESTED_VERSION"
 
+      - name: Upload release archive and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: target/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Sign and publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Download release archive and checksum
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: target/dist
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        with:
+          cosign-release: v3.1.6
+
+      - name: Sign and verify release archive
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_REF: ${{ github.ref }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$RELEASE_REF" in
+            refs/heads/main|refs/tags/"$VERSION") ;;
+            *)
+              echo "Refusing to sign a release from unsupported ref: $RELEASE_REF" >&2
+              exit 1
+              ;;
+          esac
+
+          archive="target/dist/onedrive-linux-$VERSION-x86_64.tar.gz"
+          bundle="$archive.sigstore.json"
+          (cd target/dist && sha256sum --check "$(basename "$archive").sha256")
+          cosign sign-blob "$archive" --bundle "$bundle" --yes
+          cosign verify-blob "$archive" \
+            --bundle "$bundle" \
+            --certificate-identity "https://github.com/$REPOSITORY/.github/workflows/release.yml@$RELEASE_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.release.outputs.version }}
+          tag_name: ${{ needs.build.outputs.version }}
           files: |
-            ${{ steps.release.outputs.archive }}
-            ${{ steps.release.outputs.archive }}.sha256
+            target/dist/onedrive-linux-${{ needs.build.outputs.version }}-x86_64.tar.gz
+            target/dist/onedrive-linux-${{ needs.build.outputs.version }}-x86_64.tar.gz.sha256
+            target/dist/onedrive-linux-${{ needs.build.outputs.version }}-x86_64.tar.gz.sigstore.json
           fail_on_unmatched_files: true
           generate_release_notes: true

@@ -81,11 +81,17 @@ archive from `generalchad/FerricDrive` and reported `odctl v0.16.0`.
 **Done when** a clean test user can install a published tag and the latest
 release using the steps in `RELEASING.md`. Record the tag and asset names.
 
-### R4. Design release signing
+### R4. Implement Sigstore release signing
 
-**Done when:** `CODE_SIGNING_POLICY.md` is backed by a public key or equivalent,
-private-key handling, verification in `install.sh`, revocation guidance, and
-workflow integration.
+The release workflow uses GitHub Actions OIDC for keyless Sigstore signing.
+The isolated publish job signs and verifies the archive, then publishes its
+`.sigstore.json` bundle with the archive and checksum. Remote installs require
+Cosign and verify the expected repository workflow identity; no long-lived
+signing key or secret is used.
+
+**Remaining acceptance:** exercise a published signed release through both
+version-pinned and latest-release installer paths, then record the tag, bundle
+asset and verification results as part of R1.
 
 ## P. Platform and product
 
