@@ -68,8 +68,9 @@ manual steps with expected results.
 ### Before merge and release
 
 Require successful CI for the candidate revision, including workspace version
-checks, formatting, Clippy, tests with mandatory FUSE, Rust security audit and
-the KDE Dolphin build. Require a passing **SonarQube Quality Gate** for the
+checks, formatting, Clippy, tests with mandatory FUSE, Rust security audit,
+the KDE Dolphin build and the [release archive smoke test](../RELEASING.md#test-the-archive-locally).
+Require a passing **SonarQube Quality Gate** for the
 same revision. Confirm the analyzed commit in SonarQube, review new issues
 and security hotspots, and record the analysis link and verdict. For example,
 use the project key from the repository binding and the relevant selector

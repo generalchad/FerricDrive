@@ -97,8 +97,10 @@ background request. The flyout shows subsequent activity.
 
 CI checks that every crate inherits the workspace version. Release packaging
 validates tags and produces checksums. Offline installer tests verify the
-FerricDrive URLs and archive checksums. Live download acceptance, release
-signing and artifact smoke tests remain.
+FerricDrive URLs and archive checksums. CI and the release workflow install
+the built archive in a temporary home and exercise daemon startup, CLI
+status and shutdown on a private session bus before publication. Live
+download acceptance and release signing remain.
 
 ### M6 - Long-running reliability and recovery
 
@@ -218,8 +220,7 @@ is used to make a Linux parity claim.
 
 ## 6. Recommended execution order
 
-1. Verify published downloads, smoke-test artifacts and sign releases
-   (R1/R3/R4).
+1. Verify published downloads and sign releases (R1/R4).
 2. Build the OneDrive parity matrix and finish sustained real-account
    acceptance (A1/O).
 3. Migrate provider/account persistence and extract the provider contract

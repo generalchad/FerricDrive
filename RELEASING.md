@@ -47,6 +47,37 @@ ONEDRIVE_REQUIRE_FUSE=1 cargo test --workspace
    startup as applicable.
 10. Replace or curate generated release notes from `CHANGELOG.md`.
 
+## Test the archive locally
+
+On Linux x86-64, install the build dependencies, FUSE 3 utilities and
+`dbus-run-session`. From the root of a Git checkout, run
+
+```bash
+bash .github/scripts/build_release.sh
+```
+
+This runs the same locked release build, packaging and smoke test as CI.
+Only tracked assets and extension sources enter the package.
+Pass the intended tag as an argument to check it against the workspace.
+The archive and checksum are written to `target/dist/`. To repeat the test
+on that local build, run
+
+```bash
+bash .github/scripts/test_release.sh "$(python3 -B .github/scripts/release_version.py)"
+```
+
+Use only trusted local builds. The test checks the checksum before extracting
+the archive and running its installer with `--local --no-service`. It uses a
+temporary home and runtime directory, a private session bus and a stub for
+`systemctl`. It compares installed binaries and icons with the archive, checks
+the service and desktop commands and verifies the release tag with
+`odctl --version`. The daemon starts in full local sync mode with an offline
+test configuration. It must answer `odctl status` and exit cleanly on SIGTERM.
+
+A failure blocks publication. Fix the build or installer and rerun the full
+build command. Published downloads, live sign-in, systemd activation and the
+graphical desktop still require the clean-account checks above.
+
 ## What the workflow does
 
 `.github/workflows/release.yml`:
@@ -57,7 +88,8 @@ ONEDRIVE_REQUIRE_FUSE=1 cargo test --workspace
 4. stages `onedrive-daemon`, `odctl`, and `onedrive-flyout`;
 5. includes the service, installer, README, assets, and Dolphin extension;
 6. creates an `onedrive-linux-<tag>-x86_64` tarball and SHA-256 checksum;
-7. publishes both files to the GitHub Release.
+7. smoke-tests the archive and publishes that archive and its checksum to
+   the GitHub Release only on success.
 
 The workflow does not sign binaries or archives. See
 [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).

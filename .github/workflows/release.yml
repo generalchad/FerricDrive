@@ -23,47 +23,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libdbus-1-dev pkg-config libfuse3-dev fuse3
+            libdbus-1-dev dbus-daemon pkg-config libfuse3-dev fuse3
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Validate the release tag against the workspace
-        id: version
+      - name: Build, package and test the requested release
+        id: release
         env:
           REQUESTED_VERSION: ${{ github.event.inputs.version || github.ref_name }}
-        run: |
-          VERSION="$(python3 .github/scripts/release_version.py "$REQUESTED_VERSION")"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Build
-        env:
-          ONEDRIVE_RELEASE_VERSION: ${{ steps.version.outputs.version }}
-        run: cargo build --release --workspace --locked
-
-      - name: Package
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          DIST="onedrive-linux-${VERSION}-x86_64"
-          mkdir -p "$DIST"
-          cp target/release/onedrive-daemon target/release/odctl target/release/onedrive-flyout "$DIST/"
-          cp config/systemd/onedrive-linux.service deploy.sh install.sh README.md "$DIST/"
-          # --local installs the launcher icon from ./assets, so ship it.
-          mkdir -p "$DIST/assets"
-          cp -r assets/. "$DIST/assets/"
-          # --with-dolphin-overlay compiles from these.
-          mkdir -p "$DIST/extensions"
-          cp -r extensions/. "$DIST/extensions/"
-          tar czf "$DIST.tar.gz" "$DIST"
-          sha256sum "$DIST.tar.gz" > "$DIST.tar.gz.sha256"
+        run: bash .github/scripts/build_release.sh "$REQUESTED_VERSION"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.version }}
+          tag_name: ${{ steps.release.outputs.version }}
           files: |
-            onedrive-linux-*.tar.gz
-            onedrive-linux-*.tar.gz.sha256
+            ${{ steps.release.outputs.archive }}
+            ${{ steps.release.outputs.archive }}.sha256
+          fail_on_unmatched_files: true
           generate_release_notes: true

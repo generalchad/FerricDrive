@@ -32,7 +32,7 @@ work exists. Historical completed notes remain in `DEVLOG.md`.
 | Tray/flyout | `crates/tray/src/`, `crates/flyout/src/` |
 | `odctl` | `crates/cli/src/main.rs` |
 | Install/service | `install.sh`, `deploy.sh`, `config/systemd/` |
-| CI/release | `.github/workflows/` |
+| CI/release | `.github/workflows/`, `.github/scripts/` |
 | Dolphin integration | `extensions/dolphin/` and VFS xattr tests |
 
 ## Recipe: a new config setting
@@ -77,12 +77,6 @@ fixture. The public release list was empty during verification.
 
 **Done when** a clean test user can install a published tag and the latest
 release using the steps in `RELEASING.md`. Record the tag and asset names.
-
-### R3. Add release artifact smoke tests
-
-**Done when:** a clean runner installs the archive in an isolated user
-environment, starts with a test config, verifies the service/CLI/flyout names,
-and checks the checksum.
 
 ### R4. Design release signing
 
