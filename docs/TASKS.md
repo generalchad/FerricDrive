@@ -122,15 +122,12 @@ Complete sections R and P before beginning A2. A1 can run in parallel as a
 planning and contract-design exercise, but it must not turn into an
 unvalidated multi-provider rewrite.
 
-### A1. Define the OneDrive parity matrix
+### A1. Maintain the OneDrive parity matrix
 
-Create a tracked capability matrix for the Windows OneDrive comparison. Include
-Files On-Demand, accounts/drives, sharing, selective sync, conflicts, shell
-integration, offline behavior, controls, trash semantics, scale, and lifecycle
-operations.
-
-**Done when:** each capability has an explicit owner, support target, evidence
-test, and status: complete, required, not applicable, deferred, or API-blocked.
+The [capability matrix](ONEDRIVE_PARITY.md) records the initial Linux
+targets. Update each affected row with its owner, evidence and status as
+tests and operator results arrive. Review deferred targets before expanding
+the provider contract.
 
 ### A2. Version provider and account identity in persistence
 

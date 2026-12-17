@@ -182,8 +182,8 @@ providers then use the same platform/provider separation.
   sync-control semantics.
 - **0.16.x:** recovery and schema/version migration work.
 - **0.17.x:** release integrity and supported desktop/distribution matrix.
-- **Pre-1.0 provider work:** design A1 and begin the behavior-preserving A3
-  extraction once the recovery/schema gates are dependable; do not expose a
+- **Pre-1.0 provider work:** maintain A1, finish release and platform gates,
+  then migrate identity (A2) before contract extraction (A3). Do not expose a
   second provider before the boundary is proven.
 - **1.0 Linux OneDrive:** only after real-account reliability, recoverability,
   installation, upgrade, and security criteria are met.
@@ -197,33 +197,16 @@ will map one-to-one to a milestone.
 
 ## 5. OneDrive parity definition
 
-“1:1 parity” is measured as a capability matrix, not as an undefined list of
-Windows-client details. The matrix must classify each capability as required,
-not applicable to Linux, deferred, or blocked by a provider/platform API.
-
-The initial matrix categories are:
-
-- Files On-Demand, pinning, and freeing space;
-- personal, business, multiple-account, and multiple-drive support;
-- shared files/folders, SharePoint, and Teams libraries;
-- selective sync and folder-backup workflows;
-- sharing and link-management actions;
-- conflict presentation, preservation, and resolution;
-- file-manager overlays, shell/context menus, and system controls;
-- offline behavior, reconnect, throttling, and bandwidth controls;
-- pause/resume, quota, notifications, and progress;
-- create/rename/move/delete/trash semantics;
-- large drives and many-small-file workloads;
-- install, upgrade, uninstall, recovery, and account-removal behavior.
-
-The matrix belongs in a dedicated tracked document before implementation status
-is used to make a Linux parity claim.
+The [OneDrive capability matrix](ONEDRIVE_PARITY.md) assigns owners, targets,
+status and evidence to the Windows comparison. Track demonstrated behavior
+separately from proposed targets and record the tested revision for operator
+acceptance. A passing automated slice does not establish overall parity.
 
 ## 6. Recommended execution order
 
 1. Verify published downloads and sign releases (R1/R4).
-2. Build the OneDrive parity matrix and finish sustained real-account
-   acceptance (A1/O).
+2. Record desktop and sustained real-account acceptance (P3/P4/O) against
+   the OneDrive matrix (A1).
 3. Migrate provider/account persistence and extract the provider contract
    behavior-preservingly (A2/A3).
 4. Reach the evidence-based Linux OneDrive 1.0 gate.
