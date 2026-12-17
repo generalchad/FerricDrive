@@ -6,6 +6,8 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-16
+
 ### Added
 
 - `odctl metrics` reports item, inode, cache, upload and poll counts without
