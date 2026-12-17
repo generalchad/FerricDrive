@@ -289,6 +289,10 @@ Microsoft Graph plus user-selected authentication endpoints.
 
 ## Troubleshooting
 
+**Database or sign-in failure.** Follow the [recovery procedure](docs/TOOLS.md#8-recovering-sync-state-and-sign-in)
+before changing local state. An incomplete file listing stops the sync pass.
+Leave the database and cache intact for the next poll.
+
 **Config file not found.** Run the daemon's first-use setup or create the file
 shown above.
 

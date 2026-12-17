@@ -1650,7 +1650,7 @@ async fn selective_mount_rejects_out_of_scope_mutations_before_graph() {
         {"id":"drop","name":"Café-old","folder":{},"parentReference":{"id":"root","path":"/drive/root:"}},
         {"id":"hidden","name":"doc","file":{},"parentReference":{"id":"drop","path":"/drive/root:/Café-old"}}
     ])).unwrap();
-    engine.handle_delta(items).await;
+    engine.handle_delta(items).await.unwrap();
     for id in ["drop", "hidden"] {
         assert!(db.get_item_by_id(id).await.unwrap().is_none());
     }
@@ -1685,7 +1685,7 @@ async fn selective_mount_rejects_out_of_scope_mutations_before_graph() {
     let moved = serde_json::from_value(serde_json::json!([
         {"id":"visible","name":"doc","file":{},"parentReference":{"id":"drop","path":"/drive/root:/Café-old"}}
     ])).unwrap();
-    engine.handle_delta(moved).await;
+    engine.handle_delta(moved).await.unwrap();
     assert!(db.get_item_by_id("visible").await.unwrap().is_none());
     assert_eq!(engine.pending_uploads().await, 0);
     assert!(server.received_requests().await.unwrap().is_empty());

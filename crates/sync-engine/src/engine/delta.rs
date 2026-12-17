@@ -6,6 +6,9 @@ use super::*;
 /// enough to survive a laptop being closed overnight.
 const PARTIAL_DOWNLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+// Keep transactions short enough for the mount and upload workers to share SQLite.
+pub(super) const PLACEHOLDER_BATCH: usize = 512;
+
 impl SyncEngine {
     /// One delta fetch, reporting page progress on the event channel.
     async fn fetch_delta(
@@ -71,19 +74,19 @@ impl SyncEngine {
                 "Processing {} changes…",
                 response.items.len()
             )));
-            self.handle_delta(response.items).await
+            self.handle_delta(response.items).await?
         } else {
             std::collections::HashSet::new()
         };
 
-        if let Some(link) = response.delta_link {
-            self.db.set_delta_link(&folder_id, &link).await?;
-        }
-
         // After a full sync, items in sync_folders that didn't appear in the
         // delta response were deleted from OneDrive — remove them locally too.
         if was_full_sync && !self.config.sync_folders.is_empty() {
-            self.reconcile_deleted_items(&seen_ids).await;
+            self.reconcile_deleted_items(&seen_ids).await?;
+        }
+
+        if let Some(link) = response.delta_link {
+            self.db.set_delta_link(&folder_id, &link).await?;
         }
 
         if let Err(e) = self.event_tx.send(SyncEvent::SyncCompleted) {
@@ -100,9 +103,12 @@ impl SyncEngine {
 
     /// Process a batch of remote changes from the delta API.
     /// Returns the set of item IDs seen (used for full-sync reconciliation).
-    pub async fn handle_delta(&self, changes: Vec<DriveItem>) -> std::collections::HashSet<String> {
+    pub async fn handle_delta(
+        &self,
+        changes: Vec<DriveItem>,
+    ) -> anyhow::Result<std::collections::HashSet<String>> {
         let mut seen_ids = std::collections::HashSet::with_capacity(changes.len());
-        // On-demand placeholders are written in a single transaction. Doing
+        // Write on-demand placeholders in bounded transactions. Doing
         // this one-by-one costs an fsync per item, which dominates a first sync.
         let mut db_batch: Vec<DbItem> = Vec::new();
 
@@ -121,10 +127,7 @@ impl SyncEngine {
             None
         };
 
-        let Ok(protected) = self.db.queued_upload_ids().await else {
-            error!("Cannot verify pending edits, skipping delta changes");
-            return changes.into_iter().map(|item| item.id).collect();
-        };
+        let protected = self.db.queued_upload_ids().await?;
         let mut outside = std::collections::HashSet::new();
         for item in changes {
             seen_ids.insert(item.id.clone());
@@ -133,29 +136,14 @@ impl SyncEngine {
             }
 
             if item.is_deleted() {
-                // Flush pending batch before any mutation that reads the DB.
-                if !db_batch.is_empty() {
-                    if let Err(e) = self
-                        .db
-                        .upsert_items_batch(std::mem::take(&mut db_batch))
-                        .await
-                    {
-                        error!("Failed to flush DB batch before delete: {e}");
-                    }
-                }
-                if let Ok(Some(db_item)) = self.db.get_item_by_id(&item.id).await {
-                    if !self.is_selected(&db_item.local_path) {
-                        continue;
-                    }
-                    info!("Remote delete: {:?}", db_item.local_path);
-                    if let Err(e) = self
-                        .remove_local(&db_item.local_path, db_item.is_folder)
-                        .await
-                    {
-                        warn!("Failed to remove local file {:?}: {e}", db_item.local_path);
-                    }
-                    if let Err(e) = self.db.delete_item(&item.id).await {
-                        warn!("Failed to delete DB item {}: {e}", item.id);
+                self.db
+                    .upsert_items_batch(std::mem::take(&mut db_batch))
+                    .await?;
+                if let Some(db_item) = self.db.get_item_by_id(&item.id).await? {
+                    if self.is_selected(&db_item.local_path) {
+                        self.remove_local(&db_item.local_path, db_item.is_folder)
+                            .await?;
+                        self.db.delete_item(&item.id).await?;
                     }
                 }
                 continue;
@@ -193,6 +181,11 @@ impl SyncEngine {
                     if let Ok(local_path) = self.item_local_path(&item) {
                         let is_folder = item.is_folder();
                         db_batch.push(self.drive_item_to_db(&item, &local_path, !is_folder));
+                        if db_batch.len() == PLACEHOLDER_BATCH {
+                            self.db
+                                .upsert_items_batch(std::mem::take(&mut db_batch))
+                                .await?;
+                        }
                         let state = if is_folder {
                             SyncState::Synced
                         } else {
@@ -207,43 +200,20 @@ impl SyncEngine {
                 }
             }
 
-            // Items in sync_folders (or on_demand mode) need real file I/O.
-            // Flush the batch first so DB is consistent for reads inside sync_item.
-            if !db_batch.is_empty() {
-                if let Err(e) = self
-                    .db
-                    .upsert_items_batch(std::mem::take(&mut db_batch))
-                    .await
-                {
-                    error!("Failed to flush DB batch: {e}");
-                }
-            }
-            match self.sync_item(&item).await {
-                Ok(_) => {}
-                Err(e) => {
-                    error!("Failed to sync item {}: {e}", item.id);
-                    if let Err(e2) = self
-                        .db
-                        .set_sync_state(&item.id, &SyncState::Error(e.to_string()))
-                        .await
-                    {
-                        warn!("Failed to set error state for {}: {e2}", item.id);
-                    }
-                }
+            self.db
+                .upsert_items_batch(std::mem::take(&mut db_batch))
+                .await?;
+            if let Err(e) = self.sync_item(&item).await {
+                self.db
+                    .set_sync_state(&item.id, &SyncState::Error(e.to_string()))
+                    .await?;
+                return Err(e);
             }
         }
 
-        // Flush any remaining DB-only items.
-        if !db_batch.is_empty() {
-            if let Err(e) = self.db.upsert_items_batch(db_batch).await {
-                error!("Failed to flush final DB batch: {e}");
-            }
-        }
-
-        if let Err(e) = self.db.forget_unselected(outside).await {
-            error!("Could not remove stale selection metadata: {e}");
-        }
-        seen_ids
+        self.db.upsert_items_batch(db_batch).await?;
+        self.db.forget_unselected(outside).await?;
+        Ok(seen_ids)
     }
 
     /// Sync a remote DriveItem to local disk (or create a placeholder).
@@ -510,18 +480,12 @@ impl SyncEngine {
 
     /// After a full delta sync, find items in our DB that were absent from the
     /// delta response — they were deleted from OneDrive.
-    async fn reconcile_deleted_items(&self, seen_ids: &std::collections::HashSet<String>) {
-        let all_db_items = match self.db.all_items().await {
-            Ok(items) => items,
-            Err(e) => {
-                warn!("reconcile_deleted_items: DB query failed: {e}");
-                return;
-            }
-        };
-
-        let Ok(protected) = self.db.queued_upload_ids().await else {
-            return;
-        };
+    async fn reconcile_deleted_items(
+        &self,
+        seen_ids: &std::collections::HashSet<String>,
+    ) -> anyhow::Result<()> {
+        let all_db_items = self.db.all_items().await?;
+        let protected = self.db.queued_upload_ids().await?;
         for db_item in all_db_items {
             if !self.is_selected(&db_item.local_path)
                 || seen_ids.contains(&db_item.id)
@@ -535,29 +499,21 @@ impl SyncEngine {
             if db_item.id.starts_with("_local_") {
                 continue;
             }
-            // Item no longer exists on OneDrive.
             if !db_item.is_placeholder {
-                info!("Reconcile: remote-deleted {:?}", db_item.local_path);
-                if let Err(e) = self
-                    .remove_local(&db_item.local_path, db_item.is_folder)
-                    .await
-                {
-                    warn!(
-                        "Reconcile: failed to remove local {:?}: {e}",
-                        db_item.local_path
-                    );
-                }
+                self.remove_local(&db_item.local_path, db_item.is_folder)
+                    .await?;
             }
-            if let Err(e) = self.db.delete_item(&db_item.id).await {
-                warn!("Reconcile: failed to delete DB item {}: {e}", db_item.id);
-            }
+            self.db.delete_item(&db_item.id).await?;
         }
+        Ok(())
     }
 
     /// Remove stale cache files that no longer have a corresponding DB entry,
     /// and clean up leftover .tmp files from interrupted downloads.
     /// Also prunes the item_locks DashMap to prevent unbounded growth.
     pub async fn cleanup_cache(&self) {
+        // Full local sync also creates locks, even though it has no cache.
+        self.item_locks.retain(|_, v| Arc::strong_count(v) > 1);
         let cache_dir = match &self.cache_dir {
             Some(d) => d,
             None => return,
@@ -635,9 +591,6 @@ impl SyncEngine {
             }
         }
 
-        // Prune item_locks: remove entries where we're the only holder of the Arc.
-        self.item_locks.retain(|_, v| Arc::strong_count(v) > 1);
-
         // Removing orphans only reclaims space for files that left OneDrive.
         // Everything still in the drive stays cached forever without this.
         self.enforce_cache_limit().await;
@@ -701,7 +654,7 @@ mod delta_tests {
             "file": {},
             "parentReference": {"id": "root-id", "path": "/drive/root:"}
         }));
-        engine.handle_delta(vec![item]).await;
+        engine.handle_delta(vec![item]).await.unwrap();
 
         let db_item = engine.db.get_item_by_id("item1").await.unwrap().unwrap();
         assert!(db_item.is_placeholder);
@@ -720,14 +673,14 @@ mod delta_tests {
             "file": {},
             "parentReference": {"id": "root-id", "path": "/drive/root:"}
         }));
-        engine.handle_delta(vec![item]).await;
+        engine.handle_delta(vec![item]).await.unwrap();
         assert!(engine.db.get_item_by_id("item1").await.unwrap().is_some());
 
         let deleted = drive_item(serde_json::json!({
             "id": "item1",
             "deleted": {}
         }));
-        engine.handle_delta(vec![deleted]).await;
+        engine.handle_delta(vec![deleted]).await.unwrap();
         assert!(engine.db.get_item_by_id("item1").await.unwrap().is_none());
     }
 
@@ -747,7 +700,7 @@ mod delta_tests {
             "name": "Teams Chat Files",
             "remoteItem": {"id": "other-drive-item"}
         }));
-        let seen = engine.handle_delta(vec![root, remote]).await;
+        let seen = engine.handle_delta(vec![root, remote]).await.unwrap();
 
         // Both are counted as seen (so reconciliation won't delete them)...
         assert!(seen.contains("root-id"));
@@ -768,7 +721,7 @@ mod delta_tests {
             "folder": {"childCount": 0},
             "parentReference": {"id": "root-id", "path": "/drive/root:"}
         }));
-        engine.handle_delta(vec![folder]).await;
+        engine.handle_delta(vec![folder]).await.unwrap();
 
         let db_item = engine.db.get_item_by_id("folder1").await.unwrap().unwrap();
         assert!(db_item.is_folder);
@@ -811,7 +764,8 @@ mod delta_tests {
 
         engine
             .reconcile_deleted_items(&std::collections::HashSet::new())
-            .await;
+            .await
+            .unwrap();
 
         // The stale remote item is gone; the pending local item survives.
         assert!(engine

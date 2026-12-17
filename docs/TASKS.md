@@ -98,6 +98,11 @@ without exposing account data, and tests bound any growth mechanism.
 
 ## O. Ongoing acceptance
 
+Run `cargo test -p sync-engine reliability_tests` for the M6 synthetic workload.
+Use the [recovery guide](TOOLS.md#8-recovering-sync-state-and-sign-in) on a
+disposable account to verify that a backed-up edit survives sign-in recovery.
+Compare the exported copy privately before resuming.
+
 - Dogfood browser/device-code auth with personal and tenant accounts.
 - Exercise offline, sleep/resume, throttling, and 410 delta resync.
 - Test large drives, many small files, and nested selected folders.

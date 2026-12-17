@@ -117,3 +117,54 @@ cmake --build build-overlay
 
 The overlay maps values from `user.onedrive.syncstate`; the VFS and C++ plugin
 are guarded by `crates/vfs/tests/xattr_states_have_overlays.rs`.
+
+## 8. Recovering sync state and sign-in
+
+### Preserve work first
+
+1. Close editors. If the daemon responds, check `odctl status` and
+   `odctl failed-uploads`. Export each needed version with
+   `odctl recover-upload ID /absolute/new-file` outside the sync and cache
+   directories. Check exported bytes privately, especially interrupted writes.
+2. Stop the user service with `systemctl --user stop onedrive-linux.service`.
+   For a foreground daemon use Ctrl+C. Allow the shutdown flush to finish.
+   Confirm the service is inactive, no other daemon is running and the mount
+   has gone away. If busy, close remaining handles before proceeding.
+3. Make a private backup on trusted storage. Keep the entire XDG data directory
+   for FerricDrive together (including `sync.db`, any WAL and SHM sidecars and
+   `recovery/`), the matching cache and configuration, and any ordinary local
+   sync files. Include mountpoint backups made during mode changes. Use the
+   [state locations](CONTEXT.md#4-state-and-persistence) for this user.
+   Protect credentials and session data. Never attach the backup to a report.
+
+### Database fails to open or migrate
+
+Check free space, ownership and write access to the data directory. Correct
+the underlying problem and start the same build again. A failed migration
+rolls back. A newer schema needs the matching or newer compatible build.
+Never edit the schema version, remove sidecars, clear the cache or initialize
+a fresh database over queued work.
+
+If corruption is suspected, run `sqlite3 sync.db 'PRAGMA quick_check;'` in a
+**working copy** of the stopped data directory. Expect `ok`. If the check
+fails, keep the originals offline. Verify a known-good backup in isolation
+and account for newer edits and recovery copies before restoring matching
+state for the same account and root. If that cannot be established, seek
+manual recovery before restarting. A cloud rescan cannot recover unsent bytes.
+
+### Sign-in expired or token file unreadable
+
+With a responsive daemon and a known account, run `odctl auth` and finish
+the prompt in private. Confirm sync resumes. For a read error check file
+ownership and owner-only access first. For malformed saved credentials,
+follow the stopped backup procedure above, then move only `tokens.json` into
+a new private location outside the configuration directory. Keep the app
+registration and tenant unchanged. Run `onedrive-daemon` in a terminal as the
+same user and sign back into **the same account and drive**. If uncertain
+about identity, stop before sign-in. The current database is single-account.
+If authentication fails, keep the backup, correct the sign-in issue and retry.
+
+After a successful foreground check, stop it with Ctrl+C before starting
+`systemctl --user start onedrive-linux.service`. Verify `odctl status`, inspect
+stopped uploads and confirm a known file in OneDrive. Retry an exported edit
+under a new name only after reviewing both versions.

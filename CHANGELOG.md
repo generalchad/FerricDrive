@@ -21,6 +21,10 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ### Fixed
 
+- Incomplete OneDrive listings no longer trigger deletion reconciliation.
+  Failed sync batches retry from the last valid checkpoint. Full local sync
+  releases idle transfer locks after successful polls.
+
 - The installer downloads tagged FerricDrive releases and uses the icons
   from the same archive. It rejects invalid tags and mismatched checksums.
 

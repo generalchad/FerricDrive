@@ -294,14 +294,16 @@ impl GraphClient {
             ),
         };
 
-        debug!("delta url: {url}");
-
         // Collect all pages into one response so callers get a complete batch.
         let mut all_items = Vec::new();
         let mut current_url = url;
+        let mut visited = std::collections::HashSet::new();
         let mut page = 0u32;
 
         let final_delta_link = loop {
+            if !visited.insert(current_url.clone()) {
+                return Err(GraphError::InvalidDelta);
+            }
             page += 1;
             let resp = self
                 .request_with_retry(|| async {
@@ -316,18 +318,32 @@ impl GraphClient {
                 })
                 .await?;
 
-            // Parse via serde_json::Value first so that individual items with
-            // unexpected field types don't abort the whole page.
-            let raw: serde_json::Value = resp.json().await?;
-            let page_items = raw["value"].as_array().cloned().unwrap_or_default();
-            for item_val in page_items {
-                match serde_json::from_value::<DriveItem>(item_val) {
-                    Ok(item) => all_items.push(item),
-                    Err(e) => warn!("Skipping unparseable delta item: {e}"),
+            // A missing row in a full listing can be interpreted as a deletion.
+            // Reject the entire pass before exposing any changes to the engine.
+            let DeltaResponse {
+                items,
+                next_link,
+                delta_link,
+            } = resp.json::<DeltaResponse>().await.map_err(|e| {
+                if e.is_decode() {
+                    GraphError::InvalidDelta
+                } else {
+                    GraphError::Http(e.without_url())
                 }
+            })?;
+            match (&next_link, &delta_link) {
+                (Some(link), None) | (None, Some(link))
+                    if url::Url::parse(link)
+                        .is_ok_and(|url| matches!(url.scheme(), "http" | "https")) => {}
+                _ => return Err(GraphError::InvalidDelta),
             }
-            let next_link = raw["@odata.nextLink"].as_str().map(String::from);
-            let delta_link = raw["@odata.deltaLink"].as_str().map(String::from);
+            if items
+                .iter()
+                .any(|item| item.id.is_empty() || (!item.is_deleted() && item.name.is_empty()))
+            {
+                return Err(GraphError::InvalidDelta);
+            }
+            all_items.extend(items);
 
             // A first full sync can run to many pages; report progress so the
             // wait doesn't look like a hang.
@@ -1109,7 +1125,7 @@ mod http_tests {
     }
 
     #[tokio::test]
-    async fn delta_skips_unparseable_items_instead_of_failing() {
+    async fn delta_rejects_partial_listings_instead_of_losing_unparseable_items() {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         Mock::given(method("GET"))
@@ -1125,9 +1141,10 @@ mod http_tests {
             .await;
 
         let client = test_client(&server.uri(), dir.path());
-        let resp = client.get_delta("root", None).await.unwrap();
-        assert_eq!(resp.items.len(), 1);
-        assert_eq!(resp.items[0].id, "good");
+        assert!(matches!(
+            client.get_delta("root", None).await,
+            Err(GraphError::InvalidDelta)
+        ));
     }
 
     #[tokio::test]

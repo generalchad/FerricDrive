@@ -54,7 +54,7 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
         }))
         .unwrap()
     };
-    engine.handle_delta(vec![change("original")]).await;
+    engine.handle_delta(vec![change("original")]).await.unwrap();
     std::fs::create_dir_all(&cache).unwrap();
     std::fs::write(cache.join("doc"), b"start").unwrap();
     db.set_placeholder("doc", false).await.unwrap();
@@ -108,7 +108,7 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
     .await
     .unwrap();
     // Delta has seen the competing change before the conditional PUT.
-    engine.handle_delta(vec![change("remote")]).await;
+    engine.handle_delta(vec![change("remote")]).await.unwrap();
     pending.flush_now().await;
     assert!(pending.wait_idle(Duration::from_secs(10)).await);
     assert_eq!(engine.pending_uploads().await, 0);
@@ -126,7 +126,7 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
             .as_deref(),
         Some("remote")
     );
-    engine.handle_delta(vec![change("remote")]).await;
+    engine.handle_delta(vec![change("remote")]).await.unwrap();
 
     let api = dbus::OneDriveInterface {
         engine: engine.clone(),

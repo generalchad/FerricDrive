@@ -57,7 +57,7 @@ for OneDrive on Linux.
 | M3 - Safe transfer recovery | implemented; conflict/retry edge acceptance ongoing |
 | M4 - Desktop and CLI controls | implemented |
 | M5 - Packaging and release provenance | partial |
-| M6 - Long-running reliability and recovery | in progress |
+| M6 - Long-running reliability and recovery | automated recovery coverage in place, live acceptance pending |
 | M7 - Broad platform/install support | planned |
 | M8 - Provider-independent sync core | planned |
 | M9 - Additional providers on Linux | planned |
@@ -109,11 +109,11 @@ newer-version guard are in place. FUSE edits survive the quiet period and
 shutdown timeout in SQLite. Process restart tests cover closed and interrupted
 edits, and a mount test exercises shutdown flush. Startup tests cover stale
 PID recovery and a disconnected FerricDrive mount after a process exits.
-Remaining work includes
-
-- large-backlog tests for pending edits;
-- large-drive and offline/reconnect stress coverage;
-- documented database and token recovery procedures.
+[Recovery instructions](TOOLS.md#8-recovering-sync-state-and-sign-in) cover
+database and token failures. Automated tests exercise a mixed backlog after
+restart, multi-page replay after SQLite failure, interrupted full listings
+after a 410, lock cleanup and offline/reconnect polling. Sustained real-drive,
+sleep/resume and FUSE acceptance remain open under O.
 
 ### M7 - Broad platform/install support
 

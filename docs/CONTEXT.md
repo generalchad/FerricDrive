@@ -149,7 +149,14 @@ segments.
 Delta sync first resolves the drive root and reuses the persisted delta link.
 A `410 resyncRequired` clears that link and retries as a full delta. A full
 response is also the opportunity to reconcile missing items for selected-folder
-and exclusion rules.
+and exclusion rules. Incomplete pages, repeated page links and invalid items
+abort the listing before applying changes. Placeholder writes use bounded
+transactions. The cursor advances only after processing and reconciliation
+succeed. A failed batch rolls back and the next poll replays from the last
+valid cursor, or starts a full listing after a 410. Earlier committed batches
+can be seen during replay. The complete Graph listing still fits in memory
+only up to the host's capacity. Both sync modes prune idle transfer locks
+during cleanup. See the [recovery guide](TOOLS.md#8-recovering-sync-state-and-sign-in).
 
 Downloads use a temporary/partial file and atomic completion. QuickXorHash is
 checked when Graph supplies it. Large files use upload sessions above 4 MiB;

@@ -30,6 +30,8 @@ mod delta;
 mod local;
 mod pin;
 mod recovery;
+#[cfg(test)]
+mod reliability_tests;
 pub(crate) use recovery::snapshot;
 mod uploads;
 pub use uploads::retry_delay;

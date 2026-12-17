@@ -29,6 +29,9 @@ pub enum GraphError {
     #[error("Upload session error: {0}")]
     UploadSession(String),
 
+    #[error("Incomplete or invalid delta page")]
+    InvalidDelta,
+
     /// Graph invalidated our delta token (HTTP 410 `resyncRequired`). The
     /// stored deltaLink must be discarded and the sync restarted from scratch;
     /// retrying the same link loops forever.

@@ -13,7 +13,7 @@ const DRAIN_INTERVAL_SECS: u64 = 15;
 
 /// Most entries attempted per pass, so one large backlog cannot starve
 /// everything else the engine does.
-const BATCH: usize = 8;
+pub(super) const BATCH: usize = 8;
 
 /// After this many failures an upload stops being retried automatically and is
 /// reported to the user instead. Something is wrong that waiting will not fix.
