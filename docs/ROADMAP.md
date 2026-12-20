@@ -57,6 +57,10 @@ for OneDrive on Linux.
     account management experience wherever provider capabilities permit.
     Record service-specific limitations, explain them in the UI, and preserve
     user data when an operation cannot be supported safely.
+12. **Make provider integration modular.** Adding, maintaining, or disabling
+    a provider should ordinarily require changes only in its adapter, its
+    registration with the application, and its tests. The shared engine,
+    filesystem backends, storage, and controls consume a common contract.
 
 ## 3. Current milestones
 
@@ -154,8 +158,17 @@ the OneDrive Linux 1.0 path:
 - add provider and account identity to persisted state through versioned,
   tested migrations;
 - characterize existing OneDrive behavior before and after the refactor;
-- treat extensibility as a gate: a second provider must not require broad
-  special cases in the sync engine or VFS.
+- centralize provider registration and construction at the application
+  boundary. Expose provider identity, supported capabilities and account
+  connection requirements to the shared controls through the contract;
+- keep configuration, authentication, and provider-specific protocol details
+  owned by each adapter, with shared account lifecycle and recovery policy;
+- define versioning and compatibility rules for the contract and provider-owned
+  persisted state. An unavailable or disabled provider must leave its accounts,
+  cached data and pending edits recoverable;
+- treat extensibility as a gate: the second provider must demonstrate that
+  new adapters can be integrated without provider-specific changes spreading
+  through the engine, filesystem, storage or UI.
 
 The provider boundary is a prerequisite for simultaneous multi-provider and
 multi-platform work. It should be extracted after Linux recovery and schema
@@ -265,6 +278,10 @@ acceptance. A passing automated slice does not establish overall parity.
   and shell state while preserving the provider-independent engine?
 - Which second provider is the first implementation target, subject to
   validating the Google Drive candidate against capability and API constraints?
+- Should providers eventually be independently installable at runtime?
+  Start by proving modular registration with compiled Rust adapters. Evaluate
+  a versioned plugin boundary and its security and compatibility requirements
+  if independent distribution becomes a product requirement.
 - Which parity capabilities require a first-party UI versus a provider/web
   handoff?
 

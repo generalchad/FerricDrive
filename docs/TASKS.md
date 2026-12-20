@@ -184,6 +184,13 @@ change cursors, metadata, revisions, transfer ranges/sessions, mutations, quota,
 capabilities, and provider-neutral errors. Adapt the existing Graph client to
 that contract first.
 
+Design a provider registry at the application boundary, with stable provider
+identities and capability-driven account connection and controls. Document
+the adapter integration steps and contract compatibility expectations.
+Exercise registration with a test adapter and verify that unavailable
+providers leave persisted accounts and unsent edits intact for recovery.
+Keep runtime plugin loading as a separate design decision.
+
 **Done when:** the sync engine and VFS do not depend directly on
 `graph-client`; all existing OneDrive tests pass; and the refactor does not
 change persisted behavior or user-visible semantics.
@@ -197,7 +204,11 @@ preservation, restart recovery, and concurrent use with OneDrive.
 
 **Done when:** it exercises the shared engine and VFS path without provider
 branches spreading across either crate, and the provider has end-to-end
-failure/recovery tests.
+failure/recovery tests. The integration should be localized to the new
+adapter, registry entry, provider-specific setup and tests. Any common
+contract extension must have a provider-independent purpose and maintain
+existing behavior. Exercise disabling the adapter and recovering its state
+when it is available again, alongside continued operation of other accounts.
 
 ### A5. Extract the platform filesystem boundary
 
