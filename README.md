@@ -132,13 +132,18 @@ Microsoft Graph API permissions, add the delegated permissions
 refresh tokens. This public client does not need a client secret. See
 [Microsoft's registration guide](https://learn.microsoft.com/en-us/graph/auth-register-app-v2).
 
-For automatic first-run setup, the daemon can guide an administrator through
-registration, but its generated registration currently needs the localhost
-redirect added for browser sign-in. It also writes the Azure CLI's tenant ID
-when that setup path succeeds. Review the registration and config for the
-intended accounts. Work or school tenants can require administrator consent or
-block device-code sign-in; consult the tenant administrator rather than
-bypassing organizational policy.
+On first run without a config, `onedrive-daemon` tries to create a new
+registration through the signed-in Azure CLI. It includes `http://localhost`
+and enables public-client flows. Setup keeps the CLI's tenant ID in the
+generated config. To allow either account type in a new profile, cancel the
+first sign-in, set `tenant_id = "common"` in the config below and restart.
+Manual setup offers `common` when you press Enter at the tenant prompt.
+
+Existing registrations stay unchanged. For an older registration missing
+the browser redirect, ask its owner to add `http://localhost` under **Mobile
+and desktop applications** and retry sign-in with the same account. Work or
+school tenants can require administrator consent or block device-code sign-in.
+Consult the tenant administrator if either policy prevents sign-in.
 
 Create or edit the config below; do not overwrite an existing configuration:
 

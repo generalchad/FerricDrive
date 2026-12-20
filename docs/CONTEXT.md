@@ -142,9 +142,17 @@ authorization when a graphical display is present and device-code otherwise.
 Browser authorization uses PKCE with a localhost callback.
 The intended account scope includes personal Microsoft accounts and Microsoft
 365 work or school accounts, subject to registration and tenant policy.
-`common` can address both with a matching registration. Automatic Azure CLI
-setup registers the native-client redirect and writes the CLI's tenant ID; it
-does not add the `http://localhost` redirect required by browser sign-in.
+`common` can address both with a matching registration. Manual setup defaults
+to `common` on an explicit blank answer. Automatic setup keeps the Azure CLI
+tenant ID. It registers the native-client redirect and `http://localhost`
+as public-client redirects. The browser callback adds its ephemeral port
+at sign-in. A random suffix on the display name avoids Azure CLI's
+[update of a matching registration](https://github.com/Azure/azure-cli/blob/dev/src/azure-cli/azure/cli/command_modules/role/custom.py#L857-L891).
+
+Registration or permission failure leads to [manual setup](TOOLS.md#1-build-and-run)
+without automatically retrying creation. Admin consent failure is reported
+and sign-in can still proceed subject to tenant policy. Setup only creates
+a new config after registration or complete manual input and leaves tokens alone.
 One profile has one token set and database; neither simultaneous accounts nor
 safe account switching within existing state is implemented.
 

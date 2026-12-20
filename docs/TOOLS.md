@@ -20,6 +20,14 @@ copies but does not purge configuration or user data.
 The binary names currently remain `onedrive-daemon`, `onedrive-flyout`, and
 `odctl`, even though the repository's project name is FerricDrive.
 
+For first-run setup, run `onedrive-daemon` in a terminal. If Azure CLI setup
+fails, check **App registrations** for the displayed name before trying again.
+If the app exists, finish its redirects and permissions in the portal and use
+its client ID at the manual prompt. Follow the
+[registration instructions](../README.md#configure-microsoft-authentication)
+to choose the tenant. To stop, press Ctrl+C. Keep existing config and tokens
+intact. If a config appeared during setup, review it before restarting.
+
 ## 2. Install and package
 
 For a local build:

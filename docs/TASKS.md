@@ -126,30 +126,21 @@ not a substitute.
 
 ### O1. Align first-run registration with both sign-in flows
 
-The Azure CLI setup in `graph-client/src/setup.rs` creates a multi-account-type
-registration, but only registers the native-client redirect; browser sign-in
-requires `http://localhost`. Its generated config also uses the CLI's tenant
-ID rather than `common`. The manual fallback mentions both account types but
-does not describe the browser redirect. See the registration instructions in
-`README.md` and the actual OAuth requests in `graph-client/src/auth.rs`.
-
-Add the localhost mobile/desktop redirect to new automatic registrations and
-update the manual first-run guidance to describe both account types, both
-sign-in flows and the tenant choice. Keep the existing tenant selection and
-existing registrations unchanged; explain how an operator can deliberately
-choose `common`. Do not log codes or tokens. Use focused tests for the generated
-registration arguments and guidance, including CLI failure/manual fallback;
-follow the Graph/OAuth gates in `ENGINEERING.md`.
-
-**Done when:** a new automatic registration has the browser redirect, manual
-guidance covers both flows and the deliberate tenant choice, tests cover the
-changed behavior, and remaining tenant-dependent checks are recorded under O2.
-Failure to create or update a registration must be visible; retain existing
-config and token state for retry.
+Implemented in `graph-client/src/setup.rs`. New Azure CLI registrations
+include the browser and native-client redirects and keep the CLI tenant ID.
+Manual setup explains both flows and the tenant choice. Run
+`cargo test -p graph-client setup::tests` for mocked registration and recovery.
+Live registration and account checks remain under O2.
 
 ### O2. Validate personal and work account sign-in
 
-Use separate disposable Linux users and test drives; never switch accounts in
+On a fresh test profile, verify the Azure CLI creates a new app with both
+public-client redirects, leaves existing registrations intact and writes
+the CLI tenant ID. Check manual fallback separately and confirm that an
+explicit blank tenant selects `common`. Check the generated profile with
+the intended tenant before signing in.
+
+Use separate disposable Linux users and test drives. Never switch accounts in
 an existing profile or expose credentials. With a registration configured as
 in `README.md`, exercise browser and device-code sign-in, token refresh and
 restart for personal and work/school accounts. Verify a small read and write

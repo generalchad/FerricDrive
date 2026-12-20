@@ -71,7 +71,9 @@ for OneDrive on Linux.
 ### M0 - Graph, OAuth, local state
 
 Microsoft Graph, browser and device-code auth, XDG config/token paths, and
-SQLite item/delta state are implemented.
+SQLite item/delta state are implemented. First-run registration covers both
+sign-in flows. Live personal and work or school account checks remain under
+[O2](TASKS.md#o2-validate-personal-and-work-account-sign-in).
 
 ### M1 - Delta and full local sync
 

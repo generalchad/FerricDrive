@@ -46,13 +46,9 @@ async fn main() -> Result<()> {
     .context("daemon lock task failed")??;
 
     // ── First-run setup ────────────────────────────────────────────────────────
-    // If no config file exists yet, run the automatic admin setup flow.
-    // This opens a browser for a Global Admin to log in, creates an Azure app
-    // registration via Graph API, and writes config.toml before continuing.
     let config_path = sync_engine::config::config_path();
-    if !config_path.exists() {
-        println!("First run: no config found at {}.", config_path.display());
-        println!("Starting automatic setup — a browser window will open.");
+    if !config_path.try_exists().context("check config.toml")? {
+        println!("First run. Trying Azure CLI registration with manual setup as a fallback.");
         graph_client::setup::AdminSetup::run(&config_path)
             .await
             .context("first-run admin setup")?;

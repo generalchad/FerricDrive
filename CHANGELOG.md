@@ -6,6 +6,12 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- New Azure CLI registrations include the localhost redirect for browser
+  sign-in. First-run setup explains device-code sign-in and how to choose
+  a tenant for personal and work or school accounts.
+
 ## [0.17.0] - Unreleased
 
 ### Security

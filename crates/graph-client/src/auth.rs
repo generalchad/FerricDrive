@@ -12,6 +12,7 @@ const OAUTH_SCOPE: &str = "Files.ReadWrite.All offline_access User.Read";
 const DEVICE_CODE_ENDPOINT: &str =
     "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/devicecode";
 const AUTHORIZE_ENDPOINT: &str = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize";
+pub(crate) const BROWSER_REDIRECT: &str = "http://localhost";
 
 /// How long the browser sign-in waits for the redirect before giving up.
 const BROWSER_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -194,7 +195,7 @@ impl AuthManager {
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").context("bind local redirect listener")?;
         let port = listener.local_addr()?.port();
-        let redirect_uri = format!("http://localhost:{port}");
+        let redirect_uri = format!("{BROWSER_REDIRECT}:{port}");
 
         let auth_url = format!(
             "{}?client_id={}&response_type=code&redirect_uri={}&response_mode=query\
