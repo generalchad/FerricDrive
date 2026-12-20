@@ -12,6 +12,11 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   sign-in. First-run setup explains device-code sign-in and how to choose
   a tenant for personal and work or school accounts.
 
+- Graph throttling now honors `Retry-After` delays within a bounded wait and
+  finite retry budget. Upload retries, saved upload sessions, and delta polling
+  preserve local edits and resume without restarting transfers when OneDrive
+  rate-limits requests.
+
 ## [0.17.0] - Unreleased
 
 ### Security

@@ -34,7 +34,7 @@ mod recovery;
 mod reliability_tests;
 pub(crate) use recovery::snapshot;
 mod uploads;
-pub use uploads::retry_delay;
+pub use uploads::upload_retry_delay;
 
 pub struct SyncEngine {
     config: Arc<Config>,
@@ -180,6 +180,7 @@ impl SyncEngine {
         // Only announce a connectivity change, not every poll while it holds.
         let mut offline = false;
         loop {
+            let mut wait = std::time::Duration::from_secs(self.config.delta_poll_interval_secs);
             if !self.is_paused().await {
                 match self.run_delta_sync().await {
                     Ok(()) => {
@@ -199,10 +200,14 @@ impl SyncEngine {
                         } else {
                             debug!("Still offline: {e}");
                         }
+                        wait =
+                            Self::poll_delay_after_error(self.config.delta_poll_interval_secs, &e);
                     }
                     Err(e) => {
                         error!("Delta sync error: {e}");
                         offline = false;
+                        wait =
+                            Self::poll_delay_after_error(self.config.delta_poll_interval_secs, &e);
                         if self.is_auth_error(&e) {
                             error!("Authentication failed — pausing sync. Run `onedrive-linux auth` to re-authenticate.");
                             self.pause().await;
@@ -213,10 +218,22 @@ impl SyncEngine {
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(
-                self.config.delta_poll_interval_secs,
-            ))
-            .await;
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Wait at least one poll interval, or longer if Graph asked for it.
+    fn poll_delay_after_error(
+        poll_interval_secs: u64,
+        error: &anyhow::Error,
+    ) -> std::time::Duration {
+        let interval = std::time::Duration::from_secs(poll_interval_secs);
+        let retry_after = error
+            .downcast_ref::<GraphError>()
+            .and_then(GraphError::retry_after);
+        match retry_after {
+            Some(delay) if delay > interval => delay,
+            _ => interval,
         }
     }
 

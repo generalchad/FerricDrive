@@ -252,7 +252,11 @@ already passed, opening the placeholder refreshes the revision and size.
 Older conflict files in the cache remain protected.
 
 Failed FUSE uploads enter the SQLite retry queue. The daemon drains up to
-eight due entries every 15 seconds with exponential delays. After eight
+eight due entries every 15 seconds with exponential delays, extended when
+Graph supplies a longer `Retry-After`. A throttled pass stops after that entry
+so remaining due entries keep their attempts, and the retry loop waits for the
+server delay before its next pass. FUSE closes and delta polling likewise wait
+for the larger of their normal delay and any server `Retry-After`. After eight
 attempts, or sooner for an unavailable source or a conflict during retry,
 it tries to save a private snapshot in `recovery/` beside the database.
 A single transaction moves the record into failure history, clears its

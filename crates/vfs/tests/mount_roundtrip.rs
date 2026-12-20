@@ -1379,8 +1379,8 @@ async fn shutdown_recovers_closed_edits_and_preserves_incomplete_writes() {
         engine.pause().await;
         engine.clone().start().await.unwrap();
         assert_eq!(engine.pending_uploads().await, 1);
-        engine.drain_upload_queue().await;
-        engine.drain_upload_queue().await;
+        let _ = engine.drain_upload_queue().await;
+        let _ = engine.drain_upload_queue().await;
         assert_eq!(engine.pending_uploads().await, 0);
         let requests = server.received_requests().await.unwrap();
         if mode == "open" {
@@ -1543,6 +1543,32 @@ async fn save_draft(fs: &vfs::OneDriveFS, name: &str) {
     fs.release(req, file.attr.ino, file.fh, 0, 0, false)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_throttled_close_keeps_the_edit_queued_and_bytes_intact() {
+    let root = tempfile::tempdir().unwrap();
+    let server = mock_graph().await;
+    let (db, engine, fs) = edit_fixture(root.path(), &server).await;
+    engine.sync_once().await.unwrap();
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    write_existing(&fs, true).await;
+    let pending = fs.pending_uploads();
+    pending.flush_now().await;
+    assert!(pending.wait_idle(Duration::from_secs(5)).await);
+
+    assert_eq!(engine.pending_uploads().await, 1);
+    assert!(db.due_uploads(8).await.unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(root.path().join("cache/file1")).unwrap(),
+        WRITTEN_CONTENT
+    );
 }
 
 #[tokio::test]

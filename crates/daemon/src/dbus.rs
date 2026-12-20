@@ -370,7 +370,7 @@ mod tests {
         })
         .await
         .unwrap();
-        api.engine.drain_upload_queue().await;
+        let _ = api.engine.drain_upload_queue().await;
         let rows = api.failed_uploads(0).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, "doc");

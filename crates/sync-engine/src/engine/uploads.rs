@@ -29,6 +29,17 @@ pub fn retry_delay(attempts: u32) -> chrono::Duration {
     chrono::Duration::seconds(secs)
 }
 
+/// Delay before the next retry, honoring a server-requested throttle delay
+/// when it is longer than our own backoff.
+pub fn upload_retry_delay(attempts: u32, error: &GraphError) -> chrono::Duration {
+    let backoff = retry_delay(attempts);
+    let server = error
+        .retry_after()
+        .and_then(|delay| chrono::Duration::from_std(delay).ok())
+        .unwrap_or_else(chrono::Duration::zero);
+    backoff.max(server)
+}
+
 impl PendingUpload {
     /// Adopt the server ID only after committing a successful upload.
     /// Linking first prevents a collision from replacing either cache file.
@@ -50,26 +61,34 @@ impl SyncEngine {
 
     /// Background loop draining the upload queue.
     pub(super) async fn upload_retry_loop(self: Arc<Self>) {
+        let interval = std::time::Duration::from_secs(DRAIN_INTERVAL_SECS);
+        let mut wait = interval;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(DRAIN_INTERVAL_SECS)).await;
+            tokio::time::sleep(wait).await;
+            wait = interval;
             if self.is_paused().await {
                 continue;
             }
-            self.drain_upload_queue().await;
+            if let Some(delay) = self.drain_upload_queue().await {
+                wait = interval.max(delay);
+            }
         }
     }
 
     /// Attempt every upload whose retry time has arrived.
-    pub async fn drain_upload_queue(&self) {
+    ///
+    /// Returns the server-requested delay when Graph throttled this pass; the
+    /// pass ends on that entry so remaining due entries keep their attempts.
+    pub async fn drain_upload_queue(&self) -> Option<std::time::Duration> {
         let due = match self.db.due_uploads(BATCH).await {
             Ok(due) => due,
             Err(e) => {
                 error!("Could not read the upload queue: {e}");
-                return;
+                return None;
             }
         };
         if due.is_empty() {
-            return;
+            return None;
         }
         info!("Retrying {} queued upload(s)", due.len());
 
@@ -145,9 +164,11 @@ impl SyncEngine {
                     }
                 }
                 Err(e) => {
+                    let throttled = e.retry_after();
                     let attempts = entry.attempts.saturating_add(1);
                     // Graph errors can contain response bodies and session URLs.
                     let reason = match &e {
+                        GraphError::RateLimited { .. } => "OneDrive is limiting requests".into(),
                         GraphError::Api { status, .. } => format!("Upload failed (HTTP {status})"),
                         GraphError::Auth(_) | GraphError::TokenRefresh(_) => {
                             "Authentication failed".into()
@@ -158,17 +179,18 @@ impl SyncEngine {
                     if attempts >= MAX_ATTEMPTS {
                         self.stop_upload(&entry, attempts, reason).await;
                     } else {
-                        if let Err(e) = self
-                            .db
-                            .retry_edit(&entry, retry_delay(attempts), reason)
-                            .await
-                        {
+                        let delay = upload_retry_delay(attempts, &e);
+                        if let Err(e) = self.db.retry_edit(&entry, delay, reason).await {
                             error!("Could not defer upload: {e}");
                         }
+                    }
+                    if let Some(delay) = throttled {
+                        return Some(delay);
                     }
                 }
             }
         }
+        None
     }
 
     /// Upload a queued entry, continuing a previous attempt where possible.
@@ -344,6 +366,39 @@ mod tests {
         assert!(
             total >= 30 * 60,
             "retries exhaust after {total}s — too quick to survive a short outage"
+        );
+    }
+
+    #[test]
+    fn upload_retry_delay_honours_server_delay_when_longer() {
+        let throttled = GraphError::RateLimited {
+            retry_after_secs: 3600,
+        };
+        assert_eq!(upload_retry_delay(1, &throttled).num_seconds(), 3600);
+
+        let short = GraphError::RateLimited {
+            retry_after_secs: 5,
+        };
+        assert_eq!(
+            upload_retry_delay(2, &short).num_seconds(),
+            retry_delay(2).num_seconds()
+        );
+    }
+
+    #[test]
+    fn upload_retry_delay_uses_backoff_for_other_errors() {
+        let api = GraphError::Api {
+            status: 500,
+            message: "server error".into(),
+        };
+        assert_eq!(
+            upload_retry_delay(1, &api).num_seconds(),
+            retry_delay(1).num_seconds()
+        );
+        let io = GraphError::Io(std::io::Error::other("disk"));
+        assert_eq!(
+            upload_retry_delay(3, &io).num_seconds(),
+            retry_delay(3).num_seconds()
         );
     }
 }

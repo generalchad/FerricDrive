@@ -188,7 +188,7 @@ mod tests {
         fs::write(&entry.source_path, b"unsent").unwrap();
         first.db.save_upload_session("item", "mock").await.unwrap();
         let mut events = first.subscribe();
-        first.drain_upload_queue().await;
+        let _ = first.drain_upload_queue().await;
         assert!(matches!(
             events.try_recv(),
             Ok(SyncEvent::UploadFailed { .. })
@@ -196,7 +196,7 @@ mod tests {
         drop(first);
 
         let restarted = engine(root, &server.uri());
-        restarted.drain_upload_queue().await;
+        let _ = restarted.drain_upload_queue().await;
         assert_eq!(restarted.pending_uploads().await, 0);
         assert!(restarted
             .db
@@ -263,8 +263,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let engine = engine(tmp.path(), "unused");
         queue(&engine).await;
-        engine.drain_upload_queue().await;
-        engine.drain_upload_queue().await;
+        let _ = engine.drain_upload_queue().await;
+        let _ = engine.drain_upload_queue().await;
         let records = engine.failed_uploads(0).await.unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(engine.pending_uploads().await, 0);
@@ -290,7 +290,7 @@ mod tests {
         for bytes in [b"one", b"two"] {
             let entry = queue(&first).await;
             fs::write(&entry.source_path, bytes).unwrap();
-            first.drain_upload_queue().await;
+            let _ = first.drain_upload_queue().await;
             assert_eq!(first.pending_uploads().await, 0);
         }
         drop(first);

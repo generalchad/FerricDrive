@@ -8,7 +8,7 @@ pub mod watcher;
 
 pub use config::Config;
 pub use db::{Database, DbItem, PendingUpload};
-pub use engine::{retry_delay, SyncEngine};
+pub use engine::{upload_retry_delay, SyncEngine};
 pub use filters::is_excluded_name;
 pub use quickxor::QuickXorHash;
 pub use state::{SyncEvent, SyncState};

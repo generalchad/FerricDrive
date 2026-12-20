@@ -1,6 +1,7 @@
 //! Replay real polling and SQLite recovery against a disposable drive.
 use super::{test_support::engine, *};
 use crate::db::tests::test_item;
+use crate::db::PendingUpload;
 use serde_json::json;
 use wiremock::{
     matchers::{header, method, path},
@@ -219,11 +220,11 @@ async fn restart_drains_large_mixed_backlog_in_bounded_passes() {
         .await;
     let mut remaining = COUNT;
     while remaining > 0 {
-        sync.drain_upload_queue().await;
+        let _ = sync.drain_upload_queue().await;
         remaining = remaining.saturating_sub(super::uploads::BATCH);
         assert_eq!(sync.pending_uploads().await, remaining);
     }
-    sync.drain_upload_queue().await;
+    let _ = sync.drain_upload_queue().await;
     sync.cleanup_cache().await;
     assert!(sync.item_locks.is_empty());
     assert_eq!(sync.item_and_queue_counts().await.unwrap(), (513, 0));
@@ -236,6 +237,159 @@ async fn restart_drains_large_mixed_backlog_in_bounded_passes() {
         assert!(name.ends_with(&saved));
         assert_eq!(saved[4..].parse::<usize>().unwrap() % 64, 0);
     }
+}
+
+async fn queue_entry(
+    engine: &SyncEngine,
+    id: &str,
+    attempts: u32,
+    due_offset_secs: i64,
+    bytes: &[u8],
+) -> PendingUpload {
+    let mut item = test_item(id, engine.config.sync_dir.join(id).to_str().unwrap());
+    item.parent_id = Some("parent".into());
+    engine.db.upsert_item(&item).await.unwrap();
+    let source = engine.cache_dir.as_ref().unwrap().join(id);
+    std::fs::write(&source, bytes).unwrap();
+    let entry = PendingUpload {
+        item_id: id.into(),
+        parent_id: "parent".into(),
+        name: item.name,
+        source_path: source,
+        attempts,
+        next_attempt: chrono::Utc::now() + chrono::Duration::seconds(due_offset_secs),
+        last_error: None,
+    };
+    engine.db.enqueue_upload(&entry).await.unwrap();
+    entry
+}
+
+#[tokio::test]
+async fn throttled_upload_pass_stops_after_one_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sync = engine(tmp.path(), &server.uri());
+    let first = queue_entry(&sync, "item1", 0, -2, b"first").await;
+    let second = queue_entry(&sync, "item2", 0, -1, b"second").await;
+
+    let before = chrono::Utc::now();
+    let delay = sync
+        .drain_upload_queue()
+        .await
+        .expect("throttled pass reports the server delay");
+    assert_eq!(delay, std::time::Duration::from_secs(3600));
+    assert_eq!(sync.pending_uploads().await, 2);
+
+    let due = sync.db.due_uploads(8).await.unwrap();
+    assert_eq!(due.len(), 1, "only the untouched entry should still be due");
+    assert_eq!(due[0].item_id, second.item_id);
+    assert_eq!(due[0].attempts, second.attempts);
+
+    let conn = rusqlite::Connection::open(tmp.path().join("sync.db")).unwrap();
+    let (attempts, next): (i64, String) = conn
+        .query_row(
+            "SELECT attempts, next_attempt FROM upload_queue WHERE item_id=?1",
+            [&first.item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(attempts, first.attempts as i64 + 1);
+    let next: chrono::DateTime<chrono::Utc> = next.parse().unwrap();
+    assert!(next >= before + chrono::Duration::seconds(3600));
+    assert_eq!(std::fs::read(&first.source_path).unwrap(), b"first");
+    assert_eq!(std::fs::read(&second.source_path).unwrap(), b"second");
+}
+
+#[tokio::test]
+async fn throttled_session_probe_keeps_saved_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/session/saved"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sync = engine(tmp.path(), &server.uri());
+    let size = GraphClient::large_file_threshold() as usize + 1;
+    let _entry = queue_entry(&sync, "item", 0, -1, &vec![b'x'; size]).await;
+    let url = format!("{}/session/saved", server.uri());
+    sync.db.save_upload_session("item", &url).await.unwrap();
+
+    let delay = sync
+        .drain_upload_queue()
+        .await
+        .expect("throttled probe reports the server delay");
+    assert_eq!(delay, std::time::Duration::ZERO);
+    assert_eq!(sync.db.get_upload_session("item").await.unwrap(), Some(url));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method.as_str(), "GET");
+    assert_eq!(requests[0].url.path(), "/session/saved");
+}
+
+#[tokio::test]
+async fn throttled_entry_at_last_attempt_stops_with_recoverable_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sync = engine(tmp.path(), &server.uri());
+    let _entry = queue_entry(&sync, "item", 7, -1, b"unsent").await;
+
+    let delay = sync
+        .drain_upload_queue()
+        .await
+        .expect("throttled pass reports the server delay");
+    assert_eq!(delay, std::time::Duration::from_secs(3600));
+    assert_eq!(sync.pending_uploads().await, 0);
+    let failures = sync.failed_uploads(0).await.unwrap();
+    assert_eq!(failures.len(), 1);
+    let (id, _, reason) = &failures[0];
+    assert_eq!(reason, "OneDrive is limiting requests");
+    let copy = tmp.path().join("copy");
+    sync.recover_upload(*id, copy.clone()).await.unwrap();
+    assert_eq!(std::fs::read(copy).unwrap(), b"unsent");
+}
+
+#[test]
+fn poll_delay_respects_retry_after_but_keeps_base_interval() {
+    let poll = 30;
+    let throttled = anyhow::Error::new(GraphError::RateLimited {
+        retry_after_secs: 3600,
+    });
+    assert_eq!(
+        SyncEngine::poll_delay_after_error(poll, &throttled),
+        std::time::Duration::from_secs(3600)
+    );
+    let short = anyhow::Error::new(GraphError::RateLimited {
+        retry_after_secs: 5,
+    });
+    assert_eq!(
+        SyncEngine::poll_delay_after_error(poll, &short),
+        std::time::Duration::from_secs(30)
+    );
+    let api = anyhow::Error::new(GraphError::Api {
+        status: 500,
+        message: "server error".into(),
+    });
+    assert_eq!(
+        SyncEngine::poll_delay_after_error(poll, &api),
+        std::time::Duration::from_secs(30)
+    );
+    let other = anyhow::anyhow!("plain error");
+    assert_eq!(
+        SyncEngine::poll_delay_after_error(poll, &other),
+        std::time::Duration::from_secs(30)
+    );
 }
 
 #[tokio::test]

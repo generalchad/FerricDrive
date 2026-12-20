@@ -458,13 +458,10 @@ impl OneDriveFS {
                             error!("Cannot record conflict, retained for restart: {e}");
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        let delay = sync_engine::upload_retry_delay(1, &e);
                         if let Err(e) = db
-                            .retry_edit(
-                                &entry,
-                                sync_engine::retry_delay(1),
-                                "Upload unsuccessful".into(),
-                            )
+                            .retry_edit(&entry, delay, "Upload unsuccessful".into())
                             .await
                         {
                             error!("Cannot defer upload, retained for restart: {e}");
