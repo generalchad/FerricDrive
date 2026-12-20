@@ -218,3 +218,17 @@ the first Windows provider.
 **Done when:** OneDrive passes the same provider acceptance suite on both
 platforms, with documented Windows-specific filesystem limitations and a
 signed install/upgrade/uninstall path.
+
+### A7. Expand provider coverage
+
+After A4 proves the shared path, maintain a candidate catalog and a
+provider capability matrix using the [M9 acceptance baseline](ROADMAP.md#m9---additional-providers-on-linux).
+Prioritize major providers and selected niche, self-hosted, and standards-based
+services. Assess each service's authentication, listing and change detection,
+file semantics, transfers, revision and conflict guarantees, and API access
+requirements. Record safe fallback behavior for any capability gaps.
+
+**Done for each provider when:** the shared engine and filesystem backend
+pass the applicable provider acceptance suite, including Files On-Demand and
+concurrent-account isolation. Document evidence and remaining limitations
+before promoting the integration to supported.

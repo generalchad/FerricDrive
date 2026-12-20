@@ -10,7 +10,8 @@ systems:
 
 1. reach practical capability parity with the Windows OneDrive client on
    Linux;
-2. provide equivalent functionality for additional cloud providers on Linux;
+2. extend equivalent functionality to major cloud providers and selected
+   smaller, self-hosted, and standards-based storage services on Linux;
 3. bring that provider-independent functionality to Windows, including
    OneDrive, completing the cross-platform loop.
 
@@ -51,6 +52,11 @@ for OneDrive on Linux.
     both account classes with the appropriate registration and tenant consent.
     Current profiles remain single-account; concurrent accounts and safe
     account switching require future identity isolation.
+11. **Aim for feature parity across providers.** Users should have the same
+    core file access, synchronization, offline availability, recovery, and
+    account management experience wherever provider capabilities permit.
+    Record service-specific limitations, explain them in the UI, and preserve
+    user data when an operation cannot be supported safely.
 
 ## 3. Current milestones
 
@@ -167,6 +173,29 @@ sync, change tracking, upload/download, conflict preservation, Files
 On-Demand, restart recovery, and concurrent operation alongside OneDrive.
 Provider-specific completeness follows after the shared path is proven.
 
+The long-term catalog should cover mainstream services and selected niche
+providers. Candidate integrations include Dropbox, Box, iCloud Drive, pCloud,
+MEGA, Proton Drive, Nextcloud, WebDAV, and S3-compatible storage. These are
+planning candidates. Each requires an assessment of available APIs, access
+and distribution terms, authentication, and safe file-operation semantics
+before implementation.
+
+Use a shared acceptance suite for every provider covering:
+
+- simultaneous independent accounts and roots;
+- Files On-Demand, hydration, offline pinning, and cache eviction;
+- bidirectional and selective sync, file mutations, and change tracking;
+- transfer integrity, bounded retries, conflicts, and restart recovery;
+- consistent desktop and CLI controls, progress, and sync state.
+
+Maintain a provider capability matrix with tested evidence for each feature.
+Record native support, equivalent safe behavior through the shared engine,
+API limitations, and work still required. Where a service cannot support
+an operation safely, expose the limitation and preserve pending local data.
+Keep service-specific metadata and protocol handling inside the adapter.
+Each additional provider should exercise the same engine and platform
+interfaces, with contract changes justified by concrete requirements.
+
 ### M10 - Windows platform support
 
 Reuse the provider-independent engine and provide Windows-specific integration:
@@ -198,6 +227,8 @@ providers then use the same platform/provider separation.
 - **1.1.x:** provider-boundary hardening and provider-adapter release surfaces.
 - **1.2.x:** a second, fully exercised provider on Linux and multiple-account
   support.
+- **Subsequent 1.x releases:** expand the Linux provider catalog and track
+  feature parity through the shared acceptance suite.
 - **2.x:** Windows platform integration and equivalent supported providers.
 
 These are sequencing targets rather than promises that every future release

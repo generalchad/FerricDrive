@@ -15,8 +15,10 @@ pinned or freed.
 > provenance, and broad distribution support are still in progress.
 
 The long-term goal is a shared sync engine with practical Windows OneDrive
-capability parity on Linux, equivalent functionality for additional Linux
-cloud providers, and the same provider functionality on Windows. Provider
+capability parity on Linux, equivalent functionality across major and selected
+niche cloud providers, and the same provider functionality on Windows. Files
+On-Demand, bidirectional sync, offline availability, and recovery are shared
+feature goals across providers, subject to their API capabilities. Provider
 support and filesystem integration are separate boundaries: the current
 implementation is Linux/OneDrive-first, and multi-provider and Windows support
 remain roadmap work.
