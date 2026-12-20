@@ -157,9 +157,13 @@ One profile has one token set and database; neither simultaneous accounts nor
 safe account switching within existing state is implemented.
 
 `GraphClient` uses Microsoft Graph v1.0. It retries selected transient Graph and
-network failures with backoff and honors `Retry-After` for rate limits. A 401 is
-given one refresh attempt. Item names are encoded when used as Graph path
-segments.
+network failures with exponential backoff. Throttling honors `Retry-After`
+delay-seconds or HTTP dates, clamps delays to one hour, defaults to 30 seconds
+when a 429 header is absent or invalid, and spends at most 120 seconds of
+server-requested waiting per request or upload chunk. Exhausted throttling
+returns `RateLimited` carrying the server delay instead of sleeping
+indefinitely. A 401 gets one token refresh per request independent of earlier
+retries. Item names are encoded when used as Graph path segments.
 
 Delta sync first resolves the drive root and reuses the persisted delta link.
 A `410 resyncRequired` clears that link and retries as a full delta. A full
@@ -264,7 +268,8 @@ Neither command contacts Graph. Older clients can still control sync.
 
 Small uploads use a normal Graph upload. Large uploads remember the Graph
 upload-session URL and resume from the returned offset if the session remains
-valid. Expired sessions restart from byte zero.
+valid; a throttled probe keeps the session instead of restarting it. Expired
+sessions restart from byte zero.
 
 ## 9. FUSE details
 

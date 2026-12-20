@@ -196,27 +196,33 @@ impl SyncEngine {
 
         // Continue the stored session if Graph still has it.
         if let Ok(Some(url)) = self.db.get_upload_session(&entry.item_id).await {
-            if let Some(offset) = self.graph.upload_session_offset(&url).await {
-                let session = graph_client::UploadSession {
-                    upload_url: url,
-                    expiration_date_time: None,
-                    next_expected_ranges: None,
-                };
-                info!(
-                    "Resuming upload of {} from byte {offset} of {size}",
-                    entry.name
-                );
-                let result = self
-                    .graph
-                    .upload_via_session_from(&session, &entry.source_path, size, offset)
-                    .await;
-                if result.is_ok() {
+            match self.graph.upload_session_offset(&url).await {
+                Ok(Some(offset)) => {
+                    let session = graph_client::UploadSession {
+                        upload_url: url,
+                        expiration_date_time: None,
+                        next_expected_ranges: None,
+                    };
+                    info!(
+                        "Resuming upload of {} from byte {offset} of {size}",
+                        entry.name
+                    );
+                    let result = self
+                        .graph
+                        .upload_via_session_from(&session, &entry.source_path, size, offset)
+                        .await;
+                    if result.is_ok() {
+                        let _ = self.db.clear_upload_session(&entry.item_id).await;
+                    }
+                    return result;
+                }
+                Ok(None) => {
+                    // Gone or expired — fall through and start a fresh one.
                     let _ = self.db.clear_upload_session(&entry.item_id).await;
                 }
-                return result;
+                // Throttled probe: keep the stored session for the next attempt.
+                Err(e) => return Err(e),
             }
-            // Gone or expired — fall through and start a fresh one.
-            let _ = self.db.clear_upload_session(&entry.item_id).await;
         }
 
         let session = self

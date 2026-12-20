@@ -3,6 +3,7 @@ pub mod client;
 pub mod error;
 pub mod models;
 pub mod pkce;
+mod retry;
 pub mod setup;
 
 pub use auth::AuthManager;

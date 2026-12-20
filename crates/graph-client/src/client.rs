@@ -5,6 +5,7 @@ use crate::{
         CreateFolderRequest, CreateUploadSessionRequest, DeltaResponse, DriveInfo, DriveItem,
         MoveItemRequest, MoveParentReference, UploadSession, UploadSessionItem,
     },
+    retry::{retry_after_from_headers, throttled_delay_from_headers, RetryBudget},
 };
 use bytes::Bytes;
 use futures::StreamExt;
@@ -42,10 +43,6 @@ const UPLOAD_CHUNK_SIZE: usize = 10 * 320 * 1024; // ~3.2 MB
 /// Items requested per delta page. Graph defaults to roughly 200; asking for
 /// the documented maximum keeps a first full sync to far fewer round trips.
 const DELTA_PAGE_SIZE: u32 = 1000;
-
-const MAX_RETRIES: u32 = 3;
-/// Base delay for exponential backoff (doubles each retry).
-const RETRY_BASE_DELAY_SECS: u64 = 2;
 
 pub struct GraphClient {
     http: reqwest::Client,
@@ -103,17 +100,17 @@ impl GraphClient {
 
     /// Execute a request closure with automatic retry on transient errors.
     /// Retries on: 429 (rate limit), 500, 502, 503, 504 (server errors),
-    /// and network/timeout errors. Uses exponential backoff, respecting
-    /// Retry-After headers from 429 responses.
+    /// and network/timeout errors. Throttled responses honor a bounded
+    /// Retry-After; other transient failures use exponential backoff.
     async fn request_with_retry<F, Fut>(&self, make_request: F) -> GraphResult<reqwest::Response>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = GraphResult<reqwest::Response>>,
     {
-        let mut attempt = 0u32;
+        let mut budget = RetryBudget::new();
+        let mut refreshed = false;
         loop {
             let result = make_request().await;
-            attempt += 1;
 
             match result {
                 Ok(resp) => {
@@ -121,13 +118,14 @@ impl GraphClient {
                     match status {
                         200..=299 => return Ok(resp),
                         401 => {
-                            if attempt > 1 {
+                            if refreshed {
                                 // Already retried once after a refresh — give up.
                                 return Err(GraphError::Auth(
                                     "401 Unauthorized after token refresh — re-authentication required".into(),
                                 ));
                             }
-                            warn!("Got 401, forcing token refresh (attempt {attempt})");
+                            refreshed = true;
+                            warn!("Got 401, forcing token refresh");
                             if let Err(e) = self.auth.force_refresh().await {
                                 return Err(GraphError::Auth(format!(
                                     "Token refresh failed after 401: {e} — re-authentication required"
@@ -136,19 +134,14 @@ impl GraphClient {
                             // Retry with the new token.
                         }
                         429 => {
-                            let retry_secs = resp
-                                .headers()
-                                .get("Retry-After")
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.parse::<u64>().ok())
-                                .unwrap_or(30);
-                            if attempt > MAX_RETRIES {
-                                return Err(GraphError::RateLimited {
-                                    retry_after_secs: retry_secs,
-                                });
+                            let delay = throttled_delay_from_headers(resp.headers());
+                            match budget.throttled(delay) {
+                                Ok(delay) => {
+                                    warn!("Rate limited (429), retry after {}s", delay.as_secs());
+                                    tokio::time::sleep(delay).await;
+                                }
+                                Err(e) => return Err(e),
                             }
-                            warn!("Rate limited (429), retry {attempt}/{MAX_RETRIES} after {retry_secs}s");
-                            tokio::time::sleep(std::time::Duration::from_secs(retry_secs)).await;
                         }
                         404 => return Err(GraphError::NotFound(status.to_string())),
                         // Our If-Match precondition failed: the item changed on
@@ -156,19 +149,40 @@ impl GraphClient {
                         // the precondition would overwrite someone's change.
                         412 => return Err(GraphError::Conflict),
                         500 | 502 | 503 | 504 => {
-                            if attempt > MAX_RETRIES {
-                                return Err(GraphError::Api {
-                                    status,
-                                    message: resp
-                                        .status()
-                                        .canonical_reason()
-                                        .unwrap_or("server error")
-                                        .into(),
-                                });
+                            if status == 503 {
+                                if let Some(delay) = retry_after_from_headers(resp.headers()) {
+                                    match budget.throttled(delay) {
+                                        Ok(delay) => {
+                                            warn!(
+                                                "Server error (503), retry after {}s",
+                                                delay.as_secs()
+                                            );
+                                            tokio::time::sleep(delay).await;
+                                            continue;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
                             }
-                            let delay = RETRY_BASE_DELAY_SECS * 2u64.pow(attempt - 1);
-                            warn!("Server error ({status}), retry {attempt}/{MAX_RETRIES} after {delay}s");
-                            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                            match budget.transient() {
+                                Some(delay) => {
+                                    warn!(
+                                        "Server error ({status}), retry after {}s",
+                                        delay.as_secs()
+                                    );
+                                    tokio::time::sleep(delay).await;
+                                }
+                                None => {
+                                    return Err(GraphError::Api {
+                                        status,
+                                        message: resp
+                                            .status()
+                                            .canonical_reason()
+                                            .unwrap_or("server error")
+                                            .into(),
+                                    });
+                                }
+                            }
                         }
                         _ => {
                             // Graph returns a JSON error body with the actual
@@ -196,12 +210,13 @@ impl GraphClient {
                     }
                 }
                 Err(GraphError::Http(e)) if e.is_timeout() || e.is_connect() => {
-                    if attempt > MAX_RETRIES {
-                        return Err(GraphError::Http(e));
+                    match budget.transient() {
+                        Some(delay) => {
+                            warn!("Network error, retry after {}s", delay.as_secs());
+                            tokio::time::sleep(delay).await;
+                        }
+                        None => return Err(GraphError::Http(e)),
                     }
-                    let delay = RETRY_BASE_DELAY_SECS * 2u64.pow(attempt - 1);
-                    warn!("Network error ({e}), retry {attempt}/{MAX_RETRIES} after {delay}s");
-                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -650,23 +665,50 @@ impl GraphClient {
     /// Ask Graph how much of an upload session it already holds.
     ///
     /// Returns the next byte it expects, or `None` if the session is gone —
-    /// expired, cancelled, or already completed. Sessions live for hours, so a
-    /// transfer interrupted by a closed laptop or a dropped connection can pick
-    /// up where it stopped instead of resending everything.
-    pub async fn upload_session_offset(&self, upload_url: &str) -> Option<u64> {
-        let resp = self.http.get(upload_url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
+    /// expired, cancelled, or already completed. A throttled probe returns
+    /// `RateLimited` so the caller keeps the session instead of restarting.
+    /// Sessions live for hours, so a transfer interrupted by a closed laptop or
+    /// a dropped connection can pick up where it stopped instead of resending
+    /// everything.
+    pub async fn upload_session_offset(&self, upload_url: &str) -> GraphResult<Option<u64>> {
+        let resp = match self.http.get(upload_url).send().await {
+            Ok(resp) => resp,
+            Err(_) => return Ok(None),
+        };
+        match resp.status().as_u16() {
+            429 => {
+                let delay = throttled_delay_from_headers(resp.headers());
+                return Err(GraphError::RateLimited {
+                    retry_after_secs: delay.as_secs(),
+                });
+            }
+            503 => {
+                if let Some(delay) = retry_after_from_headers(resp.headers()) {
+                    return Err(GraphError::RateLimited {
+                        retry_after_secs: delay.as_secs(),
+                    });
+                }
+            }
+            _ => {}
         }
-        let session: UploadSession = resp.json().await.ok()?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let Ok(session) = resp.json::<UploadSession>().await else {
+            return Ok(None);
+        };
         // "bytes 12345-" or "12345-67890" — the first number is what to send next.
-        let first = session.next_expected_ranges?.into_iter().next()?;
-        first
+        let Some(first) = session
+            .next_expected_ranges
+            .and_then(|ranges| ranges.into_iter().next())
+        else {
+            return Ok(None);
+        };
+        Ok(first
             .trim_start_matches("bytes ")
             .split('-')
-            .next()?
-            .parse()
-            .ok()
+            .next()
+            .and_then(|s| s.parse().ok()))
     }
 
     /// Upload the remaining chunks of a session, starting at `start_offset`.
@@ -721,9 +763,8 @@ impl GraphClient {
             let range = format!("bytes {}-{}/{}", offset, end - 1, total_size);
             debug!("Uploading chunk: {range}");
 
-            let mut attempt = 0u32;
+            let mut budget = RetryBudget::new();
             loop {
-                attempt += 1;
                 let result = self
                     .http
                     .put(&session.upload_url)
@@ -735,12 +776,17 @@ impl GraphClient {
 
                 let resp = match result {
                     Ok(resp) => resp,
-                    Err(e) if (e.is_timeout() || e.is_connect()) && attempt <= MAX_RETRIES => {
-                        let delay = RETRY_BASE_DELAY_SECS * 2u64.pow(attempt - 1);
-                        warn!("Network error uploading {range} ({e}), retry {attempt}/{MAX_RETRIES} after {delay}s");
-                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                        continue;
-                    }
+                    Err(e) if e.is_timeout() || e.is_connect() => match budget.transient() {
+                        Some(delay) => {
+                            warn!(
+                                "Network error uploading chunk, retry after {}s",
+                                delay.as_secs()
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        None => return Err(GraphError::Http(e)),
+                    },
                     Err(e) => return Err(GraphError::Http(e)),
                 };
 
@@ -762,20 +808,48 @@ impl GraphClient {
                         }
                         break;
                     }
-                    429 if attempt <= MAX_RETRIES => {
-                        let retry = resp
-                            .headers()
-                            .get("Retry-After")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(30);
-                        warn!("Rate limited during upload, retry {attempt}/{MAX_RETRIES} after {retry}s");
-                        tokio::time::sleep(std::time::Duration::from_secs(retry)).await;
+                    429 => {
+                        let delay = throttled_delay_from_headers(resp.headers());
+                        match budget.throttled(delay) {
+                            Ok(delay) => {
+                                warn!(
+                                    "Rate limited during upload, retry after {}s",
+                                    delay.as_secs()
+                                );
+                                tokio::time::sleep(delay).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
-                    500..=504 if attempt <= MAX_RETRIES => {
-                        let delay = RETRY_BASE_DELAY_SECS * 2u64.pow(attempt - 1);
-                        warn!("Server error ({status}) uploading {range}, retry {attempt}/{MAX_RETRIES} after {delay}s");
-                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    500..=504 => {
+                        if status == 503 {
+                            if let Some(delay) = retry_after_from_headers(resp.headers()) {
+                                match budget.throttled(delay) {
+                                    Ok(delay) => {
+                                        warn!(
+                                            "Server error (503) uploading chunk, retry after {}s",
+                                            delay.as_secs()
+                                        );
+                                        tokio::time::sleep(delay).await;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                        if let Some(delay) = budget.transient() {
+                            warn!(
+                                "Server error ({status}) uploading chunk, retry after {}s",
+                                delay.as_secs()
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(GraphError::UploadSession(format!(
+                            "Unexpected status {status} at range {range}: {}",
+                            body.chars().take(512).collect::<String>()
+                        )));
                     }
                     _ => {
                         let body = resp.text().await.unwrap_or_default();
@@ -1095,7 +1169,8 @@ mod http_tests {
         let client = test_client(&server.uri(), dir.path());
         let offset = client
             .upload_session_offset(&format!("{}/session/abc", server.uri()))
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             offset,
             Some(26_214_400),
@@ -1119,7 +1194,8 @@ mod http_tests {
         assert_eq!(
             client
                 .upload_session_offset(&format!("{}/session/expired", server.uri()))
-                .await,
+                .await
+                .unwrap(),
             None
         );
     }
@@ -1278,5 +1354,345 @@ mod http_tests {
             .await
             .unwrap();
         assert_eq!(item.id, "new-item");
+    }
+
+    #[tokio::test]
+    async fn metadata_429_retries_then_succeeds() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "root-id", "name": "root", "folder": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri(), dir.path());
+        let root = client.get_drive_root().await.unwrap();
+        assert_eq!(root.id, "root-id");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn metadata_429_budget_exhausts_after_four_requests() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri(), dir.path());
+        let err = client.get_drive_root().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GraphError::RateLimited {
+                    retry_after_secs: 0
+                }
+            ),
+            "expected RateLimited, got {err:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn metadata_429_large_delay_stops_without_waiting() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri(), dir.path());
+        let err = client.get_drive_root().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GraphError::RateLimited {
+                    retry_after_secs: 3600
+                }
+            ),
+            "expected RateLimited with server delay, got {err:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn metadata_503_retry_after_is_honoured() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "3600"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri(), dir.path());
+        let err = client.get_drive_root().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GraphError::RateLimited {
+                    retry_after_secs: 3600
+                }
+            ),
+            "expected RateLimited, got {err:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn small_upload_429_retries_with_same_body_and_if_match() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("small.txt");
+        std::fs::write(&src, b"payload").unwrap();
+        let upload_path = "/me/drive/items/parent1:/small.txt:/content";
+
+        Mock::given(method("PUT"))
+            .and(path(upload_path))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(upload_path))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "new-item", "name": "small.txt", "size": 7, "file": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri(), dir.path());
+        let item = client
+            .upload_file_if_match("parent1", "small.txt", &src, Some("etag-1"))
+            .await
+            .unwrap();
+        assert_eq!(item.id, "new-item");
+        let requests = server.received_requests().await.unwrap();
+        let puts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 2);
+        for req in puts {
+            assert_eq!(req.body, b"payload");
+            assert_eq!(
+                req.headers.get("if-match").unwrap().to_str().unwrap(),
+                "etag-1"
+            );
+        }
+    }
+
+    fn write_large_upload(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, Vec<u8>) {
+        let src = dir.join(name);
+        let total = LARGE_FILE_THRESHOLD as usize + 1;
+        let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        (src, data)
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_429_then_success_keeps_range_and_body() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (src, data) = write_large_upload(dir.path(), "big.bin");
+        let total = data.len();
+        let first_range = format!("bytes 0-{}/{}", UPLOAD_CHUNK_SIZE - 1, total);
+        let second_range = format!("bytes {}-{}/{}", UPLOAD_CHUNK_SIZE, total - 1, total);
+        let session_url = format!("{}/session/upload", server.uri());
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/me/drive/items/parent1:/big.bin:/createUploadSession",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": session_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/session/upload"))
+            .and(header("Content-Range", first_range.as_str()))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/session/upload"))
+            .and(header("Content-Range", first_range.as_str()))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/session/upload"))
+            .and(header("Content-Range", second_range.as_str()))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "big-id", "name": "big.bin", "size": total, "file": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri(), dir.path());
+        let item = client
+            .upload_file_if_match("parent1", "big.bin", &src, Some("etag-1"))
+            .await
+            .unwrap();
+        assert_eq!(item.id, "big-id");
+
+        let requests = server.received_requests().await.unwrap();
+        let puts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 3);
+        let ranges: Vec<_> = puts
+            .iter()
+            .map(|r| {
+                r.headers
+                    .get("content-range")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(ranges, vec![first_range.clone(), first_range, second_range]);
+        assert_eq!(puts[0].body, puts[1].body);
+        assert_eq!(puts[0].body.as_slice(), &data[..UPLOAD_CHUNK_SIZE]);
+        assert_eq!(puts[2].body.as_slice(), &data[UPLOAD_CHUNK_SIZE..]);
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_429_exhaustion_is_rate_limited() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (src, data) = write_large_upload(dir.path(), "big.bin");
+        let session_url = format!("{}/session/upload", server.uri());
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/me/drive/items/parent1:/big.bin:/createUploadSession",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": session_url
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/session/upload"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri(), dir.path());
+        let err = client
+            .upload_file_if_match("parent1", "big.bin", &src, Some("etag-1"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GraphError::RateLimited {
+                    retry_after_secs: 0
+                }
+            ),
+            "expected RateLimited, got {err:?}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        let puts = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .count();
+        assert_eq!(puts, 4);
+        assert_eq!(data.len(), LARGE_FILE_THRESHOLD as usize + 1);
+    }
+
+    #[tokio::test]
+    async fn throttled_session_probe_is_rate_limited() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        Mock::given(method("GET"))
+            .and(path("/session/throttled"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri(), dir.path());
+        let err = client
+            .upload_session_offset(&format!("{}/session/throttled", server.uri()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GraphError::RateLimited {
+                    retry_after_secs: 0
+                }
+            ),
+            "expected RateLimited, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_after_rate_limit_attempts_refresh() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/root"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let token = TokenSet {
+            access_token: "test-token".into(),
+            refresh_token: None,
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            token_type: "Bearer".into(),
+            scope: "Files.ReadWrite.All".into(),
+        };
+        let auth = Arc::new(AuthManager::for_tests(
+            token,
+            dir.path().join("tokens.json"),
+        ));
+        let client = GraphClient::with_base_url(auth, server.uri());
+        let err = client.get_drive_root().await.unwrap_err();
+        assert!(
+            matches!(err, GraphError::Auth(ref m) if m.contains("Token refresh failed after 401")),
+            "a 401 after another retry must still attempt a refresh, got {err:?}"
+        );
     }
 }

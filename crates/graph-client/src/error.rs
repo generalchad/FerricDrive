@@ -48,4 +48,16 @@ pub enum GraphError {
     RateLimited { retry_after_secs: u64 },
 }
 
+impl GraphError {
+    /// Server-requested delay carried by a throttling response.
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        match self {
+            GraphError::RateLimited { retry_after_secs } => {
+                Some(std::time::Duration::from_secs(*retry_after_secs))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub type GraphResult<T> = Result<T, GraphError>;
