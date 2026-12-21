@@ -12,6 +12,9 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   sign-in. First-run setup explains device-code sign-in and how to choose
   a tenant for personal and work or school accounts.
 
+- `chmod` on a file that is still uploading no longer gets lost when the
+  upload finishes at the same moment.
+
 - Full local sync no longer overwrites or deletes local changes OneDrive has
   not received. A changed file is replaced only if it is still the version
   that was downloaded or uploaded; otherwise your copy is kept as a

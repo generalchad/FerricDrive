@@ -925,19 +925,30 @@ impl Filesystem for OneDriveFS {
         // discarding it made `chmod +x` return success and change nothing, so
         // an executable file stopped being executable with nothing to point at.
         if let Some(mode) = set_attr.mode {
-            let item_id = {
-                let map = self.inodes.read().await;
-                map.get(&inode).map(|e| e.item_id.clone())
-            };
-            if let Some(item_id) = item_id {
-                if let Err(e) = self.db.set_mode(&item_id, mode).await {
-                    error!("could not persist mode for {item_id}: {e}");
+            // The inode read guard stays held until the mode is stored in both
+            // places. An upload that adopts the real ID swaps the DB mode row
+            // and the `modes` key under `inodes.write()`, so holding the read
+            // guard orders this chmod entirely before or after that swap.
+            // Reading the ID and dropping the guard first stored the mode
+            // under a `_local_*` ID the swap had already retired.
+            //
+            // Lock order is inodes -> modes, the same as the adoption task
+            // (inodes -> id_to_inode -> modes). `modes` is a leaf std lock that
+            // is never held across an await, and `db.set_mode` takes no
+            // engine lock. The guard is dropped before `attr_for_inode`
+            // below, which reads `inodes` again: a second read behind a
+            // queued writer would deadlock.
+            let map = self.inodes.read().await;
+            if let Some(entry) = map.get(&inode) {
+                if let Err(e) = self.db.set_mode(&entry.item_id, mode).await {
+                    error!("could not persist mode for {}: {e}", entry.item_id);
                     return Err(libc::EIO.into());
                 }
                 if let Ok(mut m) = self.modes.write() {
-                    m.insert(item_id, mode);
+                    m.insert(entry.item_id.clone(), mode);
                 }
             }
+            drop(map);
         }
 
         // For everything else (times, uid, gid) just return current attrs.
