@@ -12,6 +12,13 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   sign-in. First-run setup explains device-code sign-in and how to choose
   a tenant for personal and work or school accounts.
 
+- Full local sync no longer overwrites or deletes local changes OneDrive has
+  not received. A changed file is replaced only if it is still the version
+  that was downloaded or uploaded; otherwise your copy is kept as a
+  `_conflict_` file. A file deleted on OneDrive is removed only if it is
+  unchanged, and a deleted folder keeps any new or edited files. Downloads are
+  checked before they replace anything.
+
 - Graph throttling now honors `Retry-After` delays within a bounded wait and
   finite retry budget. Upload retries, saved upload sessions, and delta polling
   preserve local edits and resume without restarting transfers when OneDrive

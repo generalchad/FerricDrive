@@ -61,9 +61,14 @@ fn should_ignore_event(event: &Event) -> bool {
             Some(n) => n,
             None => return false,
         };
-        IGNORED_SUFFIXES.iter().any(|s| name.ends_with(s))
-            || IGNORED_PREFIXES.iter().any(|p| name.starts_with(p))
+        is_transient_name(name)
     })
+}
+
+/// Editor, lock and download-staging names that are never uploaded.
+pub fn is_transient_name(name: &str) -> bool {
+    IGNORED_SUFFIXES.iter().any(|s| name.ends_with(s))
+        || IGNORED_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// Debouncer that collapses rapid-fire events on the same path into one.

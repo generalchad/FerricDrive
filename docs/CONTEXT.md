@@ -120,7 +120,8 @@ authentication preference.
 
 `Database` opens SQLite in WAL mode. Its persistent tables cover items, delta
 links, selective-sync exclusions, upload retries and sessions, local POSIX
-modes, and local-only symlinks. A process should never edit the database
+modes, local-only symlinks, and the local file fingerprints of full local
+sync (`local_files`). A process should never edit the database
 directly while the daemon is running.
 
 On open, SQLite’s `user_version` selects ordered migrations. Empty and
@@ -128,6 +129,15 @@ unversioned databases start at zero. Schema changes and version updates
 commit together. On failure, keep the database, WAL and cache intact, correct
 the reported problem and restart to retry. If the database is newer than the
 binary, use a compatible build. Never reset the version to force a downgrade.
+
+`local_files` (schema version 5) records, per item, the size, mtime and
+QuickXorHash of the local bytes full local sync last sent or received. A
+trigger on `items` removes the record with its row, so every deletion path
+stays correct. `verified` is 1 when Graph is known to hold exactly those bytes,
+and 0 when they were sent but Graph reported different content (some accounts
+rewrite Office files on upload). Only verified records count as recoverable.
+The table is additive: version 4 data is untouched, and a missing record is
+safe, since decisions then fall back to the hash Graph reported.
 
 `SyncState` is the cross-layer state vocabulary: synced, syncing, error,
 local-only, cloud-only, conflict, pinned, and partial. The FUSE xattr maps
@@ -178,7 +188,9 @@ only up to the host's capacity. Both sync modes prune idle transfer locks
 during cleanup. See the [recovery guide](TOOLS.md#8-recovering-sync-state-and-sign-in).
 
 Downloads use a temporary/partial file and atomic completion. QuickXorHash is
-checked when Graph supplies it. Large files use upload sessions above 4 MiB;
+checked when Graph supplies it. Full local sync verifies the download in a
+staging file before it touches the local file.
+Large files use upload sessions above 4 MiB;
 session URLs are persisted so an interrupted upload can resume while Graph
 still accepts the session.
 
@@ -218,6 +230,51 @@ local watcher observes ordinary filesystem changes. It debounces create/modify
 activity and uploads selected, non-excluded files. Deletes and folder creates
 are sent through Graph. This mode does not mount FUSE.
 
+The sync directory holds the user's real files, so one rule governs every
+remote change: local bytes are replaced or removed only when OneDrive can give
+them back, meaning their QuickXorHash equals the last version synced or the
+incoming one. Anything unknown counts as unsent and is kept: unreadable, a
+symlink, a directory where a file is expected, or a file whose size or mtime
+moved while it was hashed. Timestamps never decide; they only guard a hash
+against a file that changed while being read.
+
+The last synced version is the verified `local_files` record (written after
+each download and upload), else the hash Graph reported. An upload takes its
+record before reading the file, and records nothing if the file moved during
+the upload, so a later edit is never mistaken for the sent version.
+
+For an incoming file, under the item lock:
+
+1. The tracked row is at this path, has the same ETag, and the file exists:
+   refresh metadata only. A full resync lists everything and must not read it
+   all.
+2. The local hash equals the incoming hash: adopt it without downloading.
+3. The tracked row is at this path, OneDrive's content is unchanged (same hash,
+   or same cTag when a hash is missing) and the file exists: update the row
+   only. A local edit stays pending.
+4. Otherwise download to a hidden `.ferricdrive-<id>.part` file beside the
+   destination. The watcher ignores it and an interrupted transfer resumes it.
+   A hash mismatch deletes it and leaves the local file alone. At commit the
+   local file is hashed again and replaced only if its hash is the last synced
+   one or the incoming one; otherwise it is first renamed to a conflict copy.
+
+Rules 1 and 3 require the row's own path because after a remote rename the file
+at the new path may be an unrelated user file. Rule 4 then keeps it.
+
+Conflict copies are `{stem}_conflict_{timestamp}`, with a counter when the name
+is taken, and are never overwritten. A failed download leaves the local file
+where it was and the next delta replays the item.
+
+A remote delete removes a file only if its hash is the last synced one;
+otherwise the file stays, its row is dropped and the item reports local-only.
+A folder delete removes the tracked, unmodified files below it, then the
+directories left empty, deepest first, and never recurses. Untracked, modified
+or symlinked content keeps its folder. Rows below it are dropped together,
+except items with a queued upload. Kept files are not uploaded by the delete;
+the watcher handles them when they next change.
+
+A parent directory replaced by a symlink is not detected.
+
 ## 7. Selective sync and exclusions
 
 `sync_folders` selects top-level remote folders. If non-empty, unselected items
@@ -240,6 +297,9 @@ The remote file stays in place until a conditional upload succeeds. A busy
 destination, an already uploading source, a missing revision or two remote
 identities prevent replacement. Keep the draft and retry after sync or save
 under a new name. A pending replacement must finish before another rename.
+
+Full local sync keeps a conflict as a renamed local copy beside the downloaded
+version; see [Full local sync](#full-local-sync).
 
 Ordinary updates use the recorded ETag in `If-Match`. A Graph precondition
 failure is a conflict, not permission to overwrite. FUSE and the retry worker

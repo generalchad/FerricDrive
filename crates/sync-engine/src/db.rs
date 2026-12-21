@@ -1,7 +1,9 @@
 mod edits;
+mod local_files;
 use crate::state::SyncState;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+pub use local_files::LocalFile;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
@@ -81,6 +83,7 @@ const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[
     Database::migrate_v2,
     Database::migrate_v3,
     Database::migrate_v4,
+    Database::migrate_v5,
 ];
 
 impl Database {
@@ -271,60 +274,7 @@ impl Database {
         let item = item.clone();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            // If another item already occupies this local_path (e.g. a stale entry
-            // from a previous delta sync with a different item ID), remove it first.
-            // This prevents UNIQUE constraint violations on local_path when FUSE
-            // creates new items that shadow stale DB entries.
-            conn.execute(
-                "DELETE FROM items WHERE local_path = ?1 AND id != ?2
-                 AND id NOT IN (SELECT item_id FROM upload_queue)",
-                params![item.local_path.to_string_lossy().as_ref(), item.id],
-            )?;
-            conn.execute(
-                // `pinned` is intentionally excluded from the ON CONFLICT UPDATE clause —
-                // it is user-controlled and must never be overwritten by delta sync.
-                "INSERT INTO items
-                     (id, local_path, name, parent_id, etag, ctag, size,
-                      modified_at, created_at, sha1_hash, quick_xor_hash,
-                      is_folder, is_placeholder, sync_state, pinned)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-                 ON CONFLICT(id) DO UPDATE SET
-                     local_path     = excluded.local_path,
-                     name           = excluded.name,
-                     parent_id      = excluded.parent_id,
-                     etag           = excluded.etag,
-                     ctag           = excluded.ctag,
-                     size           = excluded.size,
-                     modified_at    = excluded.modified_at,
-                     created_at     = excluded.created_at,
-                     sha1_hash      = excluded.sha1_hash,
-                     quick_xor_hash = excluded.quick_xor_hash,
-                     is_folder      = excluded.is_folder,
-                     is_placeholder = excluded.is_placeholder,
-                     sync_state     = excluded.sync_state",
-                params![
-                    item.id,
-                    item.local_path.to_string_lossy().as_ref(),
-                    item.name,
-                    item.parent_id,
-                    item.etag,
-                    item.ctag,
-                    item.size as i64,
-                    item.modified_at.map(|d| d.to_rfc3339()),
-                    item.created_at.map(|d| d.to_rfc3339()),
-                    item.sha1_hash,
-                    item.quick_xor_hash,
-                    item.is_folder as i32,
-                    item.is_placeholder as i32,
-                    item.sync_state.as_db_str(),
-                    item.pinned as i32,
-                ],
-            )?;
-            conn.execute(
-                "UPDATE upload_queue SET name=?2, parent_id=COALESCE(?3,parent_id)
-                         WHERE item_id=?1 AND (name!=?2 OR parent_id!=?3)",
-                params![item.id, item.name, item.parent_id],
-            )?;
+            write_item(conn, &item)?;
             tx.commit()?;
             debug!("upserted item {}", item.id);
             Ok(())
@@ -1404,6 +1354,66 @@ impl Database {
     }
 }
 
+/// The statements behind `upsert_item`, for callers that add their own writes
+/// to the same transaction.
+fn write_item(conn: &Connection, item: &DbItem) -> Result<()> {
+    // If another item already occupies this local_path (e.g. a stale entry
+    // from a previous delta sync with a different item ID), remove it first.
+    // This prevents UNIQUE constraint violations on local_path when FUSE
+    // creates new items that shadow stale DB entries.
+    conn.execute(
+        "DELETE FROM items WHERE local_path = ?1 AND id != ?2
+             AND id NOT IN (SELECT item_id FROM upload_queue)",
+        params![item.local_path.to_string_lossy().as_ref(), item.id],
+    )?;
+    conn.execute(
+        // `pinned` is intentionally excluded from the ON CONFLICT UPDATE clause —
+        // it is user-controlled and must never be overwritten by delta sync.
+        "INSERT INTO items
+                 (id, local_path, name, parent_id, etag, ctag, size,
+                  modified_at, created_at, sha1_hash, quick_xor_hash,
+                  is_folder, is_placeholder, sync_state, pinned)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+             ON CONFLICT(id) DO UPDATE SET
+                 local_path     = excluded.local_path,
+                 name           = excluded.name,
+                 parent_id      = excluded.parent_id,
+                 etag           = excluded.etag,
+                 ctag           = excluded.ctag,
+                 size           = excluded.size,
+                 modified_at    = excluded.modified_at,
+                 created_at     = excluded.created_at,
+                 sha1_hash      = excluded.sha1_hash,
+                 quick_xor_hash = excluded.quick_xor_hash,
+                 is_folder      = excluded.is_folder,
+                 is_placeholder = excluded.is_placeholder,
+                 sync_state     = excluded.sync_state",
+        params![
+            item.id,
+            item.local_path.to_string_lossy().as_ref(),
+            item.name,
+            item.parent_id,
+            item.etag,
+            item.ctag,
+            item.size as i64,
+            item.modified_at.map(|d| d.to_rfc3339()),
+            item.created_at.map(|d| d.to_rfc3339()),
+            item.sha1_hash,
+            item.quick_xor_hash,
+            item.is_folder as i32,
+            item.is_placeholder as i32,
+            item.sync_state.as_db_str(),
+            item.pinned as i32,
+        ],
+    )?;
+    conn.execute(
+        "UPDATE upload_queue SET name=?2, parent_id=COALESCE(?3,parent_id)
+                     WHERE item_id=?1 AND (name!=?2 OR parent_id!=?3)",
+        params![item.id, item.name, item.parent_id],
+    )?;
+    Ok(())
+}
+
 fn row_to_item(row: &rusqlite::Row) -> Result<DbItem> {
     let path_str: String = row.get(1)?;
     let sync_state_str: String = row.get(13)?;
@@ -1539,6 +1549,126 @@ pub(crate) mod tests {
         assert!(db.get_item_by_id("a").await.unwrap().unwrap().pinned);
         assert_eq!(db.due_uploads(1).await.unwrap()[0].attempts, 7);
         assert_eq!(schema_version(&db.conn.lock()), MIGRATIONS.len() as i32);
+    }
+
+    #[tokio::test]
+    async fn upgrades_a_version_four_database_without_loss_and_tracks_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        let legacy = Connection::open(&path).unwrap();
+        for migrate in &MIGRATIONS[..4] {
+            migrate(&legacy).unwrap();
+        }
+        legacy.pragma_update(None, "user_version", 4).unwrap();
+        legacy
+            .execute_batch(
+                "INSERT INTO items (id,local_path,name,pinned) VALUES ('a','/sync/a','a',1);
+                 INSERT INTO items (id,local_path,name) VALUES ('b','/sync/b','b');
+                 INSERT INTO upload_queue (item_id,parent_id,name,source_path,attempts,next_attempt)
+                    VALUES ('a','parent','a','/cache/a',3,'2020-01-01T00:00:00+00:00');
+                 INSERT INTO local_modes (item_id,mode) VALUES ('b',493);",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(schema_version(&db.conn.lock()), 5);
+        assert!(db.get_item_by_id("a").await.unwrap().unwrap().pinned);
+        assert!(db.get_item_by_id("b").await.unwrap().is_some());
+        assert_eq!(db.due_uploads(1).await.unwrap()[0].attempts, 3);
+        assert_eq!(db.all_modes().await.unwrap(), [("b".to_string(), 493)]);
+        assert!(db.local_file("a").await.unwrap().is_none());
+
+        // The trigger ties each record to its row, whichever path deletes it.
+        let known = LocalFile {
+            size: 3,
+            mtime_ns: 7,
+            hash: "h".into(),
+            verified: true,
+        };
+        let item = db.get_item_by_id("b").await.unwrap().unwrap();
+        db.upsert_item_with_local_file(&item, Some(&known))
+            .await
+            .unwrap();
+        assert_eq!(db.local_file("b").await.unwrap(), Some(known));
+        db.conn
+            .lock()
+            .execute("DELETE FROM items WHERE id='b'", [])
+            .unwrap();
+        assert!(db.local_file("b").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn local_file_follows_its_item_and_is_replaced_or_forgotten_with_it() {
+        let (_dir, db) = open_temp_db();
+        let known = |hash: &str| LocalFile {
+            size: 1,
+            mtime_ns: 2,
+            hash: hash.into(),
+            verified: true,
+        };
+        let item = test_item("id1", "/sync/doc.txt");
+        db.upsert_item_with_local_file(&item, Some(&known("h1")))
+            .await
+            .unwrap();
+        db.upsert_item_with_local_file(&item, Some(&known("h2")))
+            .await
+            .unwrap();
+        assert_eq!(db.local_file("id1").await.unwrap(), Some(known("h2")));
+
+        // A plain upsert keeps the record; `None` forgets it.
+        db.upsert_item(&item).await.unwrap();
+        assert!(db.local_file("id1").await.unwrap().is_some());
+        db.upsert_item_with_local_file(&item, None).await.unwrap();
+        assert!(db.local_file("id1").await.unwrap().is_none());
+
+        // The row that loses its path to another id takes its record along.
+        db.upsert_item_with_local_file(&item, Some(&known("h3")))
+            .await
+            .unwrap();
+        db.upsert_item(&test_item("id2", "/sync/doc.txt"))
+            .await
+            .unwrap();
+        assert!(db.local_file("id1").await.unwrap().is_none());
+        db.upsert_item_with_local_file(&test_item("id2", "/sync/doc.txt"), Some(&known("h4")))
+            .await
+            .unwrap();
+        db.delete_item("id2").await.unwrap();
+        assert!(db.local_file("id2").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rows_below_a_folder_match_by_literal_prefix_and_spare_queued_uploads() {
+        let (_dir, db) = open_temp_db();
+        for (id, path) in [
+            ("star", "/sync/a*"),
+            ("star-child", "/sync/a*/f"),
+            ("star-deep", "/sync/a*/d/g"),
+            ("bracket-child", "/sync/a[b]/f"),
+            ("sibling", "/sync/abc/f"),
+            ("prefix-only", "/sync/a*b"),
+            ("queued", "/sync/a*/queued"),
+        ] {
+            db.upsert_item(&test_item(id, path)).await.unwrap();
+        }
+        db.enqueue_upload(&pending("queued", 0, Utc::now()))
+            .await
+            .unwrap();
+        db.set_mode("star-child", 0o755).await.unwrap();
+
+        let below = db.items_below(Path::new("/sync/a*")).await.unwrap();
+        let ids: Vec<_> = below.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["star-deep", "star-child", "queued"]);
+
+        assert_eq!(
+            db.delete_items_below(Path::new("/sync/a*")).await.unwrap(),
+            2
+        );
+        for id in ["star", "queued", "bracket-child", "sibling", "prefix-only"] {
+            assert!(db.get_item_by_id(id).await.unwrap().is_some(), "{id}");
+        }
+        assert!(db.get_item_by_id("star-child").await.unwrap().is_none());
+        assert!(db.all_modes().await.unwrap().is_empty());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! The engine's responsibilities are split across submodules:
 //! - [`delta`]  — remote delta sync, download, reconciliation, cache cleanup
 //! - [`local`]  — local filesystem watcher and uploads
+//! - `local_content` — full-sync rules for replacing and removing local files
 //! - [`pin`]    — pin/unpin (always-on-device) handling
 use crate::{
     config::Config,
@@ -28,6 +29,9 @@ use tracing::{debug, error, info, warn};
 mod cache;
 mod delta;
 mod local;
+mod local_content;
+#[cfg(test)]
+mod local_content_tests;
 mod pin;
 mod recovery;
 #[cfg(test)]

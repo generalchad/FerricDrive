@@ -24,7 +24,7 @@ work exists. Historical completed notes remain in `DEVLOG.md`.
 | OAuth/browser/device code | `crates/graph-client/src/auth.rs`, `pkce.rs`, `setup.rs` |
 | Config/defaults | `crates/sync-engine/src/config.rs`, `crates/flyout/src/settings.rs` |
 | Delta/reconciliation | `crates/sync-engine/src/engine/delta.rs` |
-| Local watcher/full sync | `crates/sync-engine/src/engine/local.rs`, `watcher.rs` |
+| Local watcher/full sync | `crates/sync-engine/src/engine/local.rs`, `local_content.rs`, `watcher.rs`, `db/local_files.rs` |
 | Retry/upload | `crates/sync-engine/src/engine/uploads.rs`, `db.rs` |
 | Cache/pin/unpin | `crates/sync-engine/src/engine/cache.rs`, `pin.rs` |
 | FUSE operations | `crates/vfs/src/filesystem.rs`, `mount.rs`, `pending.rs` |

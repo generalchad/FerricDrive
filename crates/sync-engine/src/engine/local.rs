@@ -1,6 +1,8 @@
 //! Local filesystem watching and uploads (non-on-demand mode).
 
+use super::local_content::{current_size_and_mtime, observe, Observed};
 use super::*;
+use crate::db::LocalFile;
 
 impl SyncEngine {
     pub(super) async fn local_watcher_loop(self: Arc<Self>) -> anyhow::Result<()> {
@@ -100,12 +102,46 @@ impl SyncEngine {
             warn!("Failed to send ItemStateChanged event: {e}");
         }
 
+        // Only full local sync keeps fingerprints. In on-demand mode `path` is
+        // inside our own FUSE mount, where reading it again would be a second
+        // full read through the mount.
+        let track = !self.config.on_demand;
+        // Taken before the upload reads the file: bytes written after this
+        // point must never be recorded as the version OneDrive has.
+        let before = match track.then(|| observe(path)) {
+            Some(observing) => match observing.await {
+                Observed::File(file) => Some(file),
+                _ => None,
+            },
+            None => None,
+        };
         let result_item = self
             .graph
             .upload_file_if_match(&parent_id, name, path, e_tag.as_deref())
             .await?;
         let db_item = self.drive_item_to_db(&result_item, path, false);
-        self.db.upsert_item(&db_item).await?;
+        if track {
+            // A file that moved during the upload may not be what was sent, so
+            // nothing is recorded. If it held still but Graph reports other
+            // content (some accounts rewrite Office files), the bytes were
+            // sent but are not recoverable: record them as unverified.
+            let fingerprint = match before {
+                Some(file)
+                    if current_size_and_mtime(path).await == Some((file.size, file.mtime_ns)) =>
+                {
+                    let verified = result_item
+                        .quick_xor_hash()
+                        .is_none_or(|hash| hash == file.hash);
+                    Some(LocalFile { verified, ..file })
+                }
+                _ => None,
+            };
+            self.db
+                .upsert_item_with_local_file(&db_item, fingerprint.as_ref())
+                .await?;
+        } else {
+            self.db.upsert_item(&db_item).await?;
+        }
 
         if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
             path: path.to_path_buf(),
@@ -124,7 +160,13 @@ impl SyncEngine {
         }
 
         for path in &event.paths {
-            if self.is_excluded(path) || !self.is_selected(path) {
+            // A rename event carries both names, so the watcher's own filter
+            // lets through a temporary or staging name paired with a real one.
+            let transient = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::watcher::is_transient_name);
+            if transient || self.is_excluded(path) || !self.is_selected(path) {
                 continue;
             }
 
