@@ -250,7 +250,7 @@ async fn queue_entry(
     item.parent_id = Some("parent".into());
     engine.db.upsert_item(&item).await.unwrap();
     let source = engine.cache_dir.as_ref().unwrap().join(id);
-    std::fs::write(&source, bytes).unwrap();
+    tokio::fs::write(&source, bytes).await.unwrap();
     let entry = PendingUpload {
         item_id: id.into(),
         parent_id: "parent".into(),
