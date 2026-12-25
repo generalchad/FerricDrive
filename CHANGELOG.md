@@ -30,6 +30,10 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   anything on OneDrive that is newer or was never synced to this device, and
   brings it back.
 
+- Full local sync sends local renames and moves as moves. The item keeps its
+  sharing links and version history, instead of being uploaded again while the
+  old one stayed on OneDrive.
+
 - Full local sync follows renames and moves made on OneDrive: the local file
   or folder moves with them instead of leaving the old copy behind. Anything
   already at the new name is kept, and edited files stay untouched.

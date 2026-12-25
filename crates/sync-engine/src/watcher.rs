@@ -1,6 +1,6 @@
 use anyhow::Result;
 use notify::{
-    event::{AccessKind, AccessMode},
+    event::{AccessKind, AccessMode, ModifyKind, RenameMode},
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
 use std::{
@@ -81,12 +81,16 @@ pub struct LocalChange {
     /// The path was deleted at some point. Only this makes a missing file a
     /// deletion: a path can also be missing because it was renamed.
     pub removed: bool,
+    /// Where what is here now was before it was renamed, as the path the
+    /// database still has for it.
+    pub moved_from: Option<PathBuf>,
     /// How often sending it has failed.
     pub attempts: u32,
 }
 
 struct Pending {
     removed: bool,
+    moved_from: Option<PathBuf>,
     attempts: u32,
     due: Instant,
 }
@@ -96,6 +100,9 @@ struct Pending {
 /// Events only say that something happened to a path. A save can arrive as
 /// open, modify, close or as delete, create, so no single event of a burst may
 /// decide the outcome. Whoever takes a path looks at the disk instead.
+///
+/// A rename is the exception: afterwards nothing on disk says where a file came
+/// from, so the queue remembers it, across several renames if need be.
 #[derive(Default)]
 pub struct LocalChanges {
     pending: HashMap<PathBuf, Pending>,
@@ -115,13 +122,76 @@ impl LocalChanges {
             let due = now + Duration::from_millis(DEBOUNCE_MS);
             let entry = self.pending.entry(path.clone()).or_insert(Pending {
                 removed: false,
+                moved_from: None,
                 attempts: 0,
                 due,
             });
             entry.removed |= event.kind.is_remove();
             entry.attempts = 0;
             entry.due = due;
+            if event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::From)) {
+                // What was here lives on elsewhere, whatever happened before.
+                entry.removed = false;
+            }
         }
+        if event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::Both)) {
+            if let [from, to] = event.paths.as_slice() {
+                self.follow_rename(from, to);
+            }
+        }
+    }
+
+    fn follow_rename(&mut self, from: &Path, to: &Path) {
+        let origin = self.origin(from);
+        if let Some(entry) = self.pending.get_mut(from) {
+            entry.moved_from = None;
+        }
+        // Changes waiting inside a renamed folder are now found under its new
+        // name.
+        let inside: Vec<PathBuf> = self
+            .pending
+            .keys()
+            .filter(|path| is_inside(path, from))
+            .cloned()
+            .collect();
+        for path in inside {
+            let (Some(entry), Some(path)) = (self.pending.remove(&path), rebased(&path, from, to))
+            else {
+                continue;
+            };
+            self.pending.insert(path, entry);
+        }
+        if let Some(entry) = self.pending.get_mut(to) {
+            entry.moved_from = (origin != to).then_some(origin);
+        }
+    }
+
+    /// The path the database has for what was at `path`: renames that are
+    /// still waiting, of the path itself or of a folder above it, are undone.
+    fn origin(&self, path: &Path) -> PathBuf {
+        path.ancestors()
+            .find_map(|dir| {
+                let from = self.pending.get(dir)?.moved_from.as_deref()?;
+                rebased(path, dir, from)
+            })
+            .unwrap_or_else(|| path.to_owned())
+    }
+
+    /// The database now has everything in the folder `from` under `to`.
+    pub fn folder_moved(&mut self, from: &Path, to: &Path) {
+        for entry in self.pending.values_mut() {
+            rebase_origin(&mut entry.moved_from, from, to);
+        }
+    }
+
+    /// Whether a folder above `path` still has to be moved. Until then the
+    /// database knows its contents under another name.
+    pub fn waits_for_folder(&self, path: &Path) -> bool {
+        path.ancestors().skip(1).any(|dir| {
+            self.pending
+                .get(dir)
+                .is_some_and(|entry| entry.moved_from.is_some())
+        })
     }
 
     /// Queue a path nothing reported, such as the contents of a folder that
@@ -129,20 +199,25 @@ impl LocalChanges {
     pub fn queue(&mut self, path: PathBuf, now: Instant) {
         self.pending.entry(path).or_insert(Pending {
             removed: false,
+            moved_from: None,
             attempts: 0,
             due: now,
         });
     }
 
     /// Put a change back that could not be sent. A newer event for the path
-    /// keeps its own timing, but a deletion is not forgotten.
+    /// keeps its own timing, but a deletion or rename is not forgotten.
     pub fn defer(&mut self, change: LocalChange, due: Instant) {
         let entry = self.pending.entry(change.path).or_insert(Pending {
             removed: false,
+            moved_from: None,
             attempts: change.attempts,
             due,
         });
         entry.removed |= change.removed;
+        if entry.moved_from.is_none() {
+            entry.moved_from = change.moved_from;
+        }
     }
 
     #[cfg(test)]
@@ -158,20 +233,30 @@ impl LocalChanges {
 
     /// Take every settled path: first those to create or update, parents
     /// before their contents, then deletions, contents before their parents.
+    /// What is inside a renamed folder waits until the folder has settled.
     pub fn take_ready(&mut self, now: Instant) -> Vec<LocalChange> {
         let mut ready = Vec::new();
+        let unsettled: Vec<PathBuf> = self
+            .pending
+            .iter()
+            .filter(|(_, entry)| entry.moved_from.is_some() && entry.due > now)
+            .map(|(path, _)| path.clone())
+            .collect();
         self.pending.retain(|path, entry| {
-            let settled = entry.due <= now;
+            let settled = entry.due <= now && !unsettled.iter().any(|dir| is_inside(path, dir));
             if settled {
                 ready.push(LocalChange {
                     path: path.clone(),
                     removed: entry.removed,
+                    moved_from: entry.moved_from.take(),
                     attempts: entry.attempts,
                 });
             }
             !settled
         });
-        ready.sort_by(|a, b| match (a.removed, b.removed) {
+        // Something that was renamed here replaces whatever was removed.
+        let gone = |change: &LocalChange| change.removed && change.moved_from.is_none();
+        ready.sort_by(|a, b| match (gone(a), gone(b)) {
             (true, true) => b.path.cmp(&a.path),
             (false, false) => a.path.cmp(&b.path),
             (a, b) => a.cmp(&b),
@@ -180,10 +265,32 @@ impl LocalChanges {
     }
 }
 
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    path != dir && path.starts_with(dir)
+}
+
+/// `path` with its leading `from` replaced by `to`, if it is there or below.
+fn rebased(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    // Joining nothing would add a trailing slash.
+    Some(if rest.as_os_str().is_empty() {
+        to.to_owned()
+    } else {
+        to.join(rest)
+    })
+}
+
+/// Follow a folder move the database has made.
+pub fn rebase_origin(origin: &mut Option<PathBuf>, from: &Path, to: &Path) {
+    if let Some(path) = origin.as_deref().filter(|path| is_inside(path, from)) {
+        *origin = rebased(path, from, to);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind};
+    use notify::event::{CreateKind, DataChange, RemoveKind};
 
     const MODIFY: EventKind = EventKind::Modify(ModifyKind::Data(DataChange::Any));
     const CREATE: EventKind = EventKind::Create(CreateKind::File);
@@ -256,6 +363,123 @@ mod tests {
         ]);
         let order: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(order, ["/new", "/new/file", "/old/file", "/old"]);
+    }
+
+    /// What notify reports for a rename inside the watched directory.
+    fn rename(from: &str, to: &str) -> [Event; 3] {
+        let kind = |mode| EventKind::Modify(ModifyKind::Name(mode));
+        [
+            event(kind(RenameMode::From), from),
+            event(kind(RenameMode::To), to),
+            event(kind(RenameMode::Both), from).add_path(PathBuf::from(to)),
+        ]
+    }
+
+    /// Path, origin and whether it was removed, for everything that settled.
+    fn settle_moves(events: &[Event]) -> Vec<(String, Option<String>, bool)> {
+        let mut changes = LocalChanges::default();
+        let now = Instant::now();
+        for event in events {
+            changes.feed(event, now);
+        }
+        let text = |path: PathBuf| path.to_str().unwrap().to_owned();
+        changes
+            .take_ready(now + Duration::from_millis(DEBOUNCE_MS))
+            .into_iter()
+            .map(|c| (text(c.path), c.moved_from.map(text), c.removed))
+            .collect()
+    }
+
+    fn at(path: &str, origin: Option<&str>) -> (String, Option<String>, bool) {
+        (path.into(), origin.map(Into::into), false)
+    }
+
+    #[test]
+    fn a_rename_remembers_its_origin_through_every_further_rename() {
+        let twice = [rename("/a", "/b"), rename("/b", "/c")].concat();
+        assert_eq!(
+            settle_moves(&twice),
+            [at("/a", None), at("/b", None), at("/c", Some("/a"))]
+        );
+        let back = [rename("/a", "/b"), rename("/b", "/a")].concat();
+        assert_eq!(settle_moves(&back), [at("/a", None), at("/b", None)]);
+    }
+
+    #[test]
+    fn a_renamed_path_is_not_a_deleted_one() {
+        let events = [
+            vec![event(REMOVE, "/a"), event(CREATE, "/a")],
+            rename("/a", "/b").to_vec(),
+        ]
+        .concat();
+        assert_eq!(
+            settle_moves(&events),
+            [at("/a", None), at("/b", Some("/a"))]
+        );
+    }
+
+    #[test]
+    fn changes_inside_a_renamed_folder_follow_it() {
+        let events = [
+            vec![event(MODIFY, "/d/edit"), event(REMOVE, "/d/gone")],
+            rename("/d/x", "/d/y").to_vec(),
+            rename("/d", "/e").to_vec(),
+            // Moved out of the folder after it got its new name.
+            rename("/e/z", "/z").to_vec(),
+        ]
+        .concat();
+        assert_eq!(
+            settle_moves(&events),
+            [
+                at("/d", None),
+                at("/e", Some("/d")),
+                at("/e/edit", None),
+                at("/e/x", None),
+                at("/e/y", Some("/d/x")),
+                at("/e/z", None),
+                at("/z", Some("/d/z")),
+                ("/e/gone".into(), None, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_contents_of_a_renamed_folder_wait_for_it() {
+        let mut changes = LocalChanges::default();
+        let start = Instant::now();
+        let window = Duration::from_millis(DEBOUNCE_MS);
+        changes.feed(&event(MODIFY, "/d/a"), start);
+        for event in rename("/d", "/e") {
+            changes.feed(&event, start + window / 2);
+        }
+        assert!(changes.waits_for_folder(Path::new("/e/a")));
+        assert!(!changes.waits_for_folder(Path::new("/e")));
+        assert!(changes.take_ready(start + window).is_empty());
+
+        // Still so after the folder could not be sent.
+        let ready = changes.take_ready(start + window * 2);
+        let folder = ready.into_iter().find(|c| c.moved_from.is_some()).unwrap();
+        changes.defer(folder, start + window * 9);
+        changes.queue("/e/a".into(), start);
+        assert!(changes.take_ready(start + window * 8).is_empty());
+        assert_eq!(changes.take_ready(start + window * 9).len(), 2);
+    }
+
+    #[test]
+    fn origins_follow_a_folder_the_database_moved() {
+        let mut changes = LocalChanges::default();
+        let now = Instant::now();
+        for event in rename("/d/x", "/z") {
+            changes.feed(&event, now);
+        }
+        changes.folder_moved(Path::new("/d"), Path::new("/e"));
+        let ready = changes.take_ready(now + Duration::from_secs(1));
+        assert!(
+            ready
+                .iter()
+                .any(|c| c.path == Path::new("/z")
+                    && c.moved_from.as_deref() == Some("/e/x".as_ref()))
+        );
     }
 
     #[test]

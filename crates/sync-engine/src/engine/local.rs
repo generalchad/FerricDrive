@@ -41,7 +41,7 @@ impl SyncEngine {
             }
             let now = Instant::now();
             if scan_at.is_some_and(|at| at <= now) {
-                scan_at = match self.queue_unsent_edits(&mut changes, now).await {
+                scan_at = match self.queue_unsent_edits(&mut changes, None, now).await {
                     Ok(()) => None,
                     Err(e) => {
                         warn!("Could not check for unsent edits: {e}");
@@ -206,7 +206,7 @@ impl SyncEngine {
     /// The OneDrive ID of a local folder. Only the sync directory itself may
     /// be missing from the database; a file in any other unknown folder would
     /// otherwise end up in the wrong place.
-    async fn parent_id(&self, folder: &Path) -> anyhow::Result<String> {
+    pub(super) async fn parent_id(&self, folder: &Path) -> anyhow::Result<String> {
         if let Some(row) = self.db.get_item_by_path(folder).await? {
             anyhow::ensure!(row.is_folder, "parent is not a folder on OneDrive");
             return Ok(row.id);
@@ -288,6 +288,7 @@ mod tests {
             let change = LocalChange {
                 path: path.clone(),
                 removed,
+                moved_from: None,
                 attempts: 0,
             };
             let mut changes = LocalChanges::default();

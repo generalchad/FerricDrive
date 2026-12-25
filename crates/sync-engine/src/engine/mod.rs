@@ -5,6 +5,7 @@
 //! - [`local`]  — local filesystem watcher and uploads
 //! - `local_changes` — full-sync rules for sending local changes
 //! - `local_content` — full-sync rules for replacing and removing local files
+//! - `local_moves` / `local_renames` — moves made on OneDrive / on this device
 //! - [`pin`]    — pin/unpin (always-on-device) handling
 use crate::{
     config::Config,
@@ -37,6 +38,9 @@ mod local_content_tests;
 mod local_moves;
 #[cfg(test)]
 mod local_moves_tests;
+#[cfg(test)]
+mod local_rename_tests;
+mod local_renames;
 #[cfg(test)]
 mod local_tests;
 mod pin;

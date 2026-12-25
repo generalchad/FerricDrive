@@ -15,7 +15,7 @@ const DOC: &str = "/me/drive/items/doc";
 const DOC_CONTENT: &str = "/me/drive/items/root:/doc.txt:/content";
 
 /// A drive that accepts uploads, folder creates and deletes.
-async fn accept_changes(server: &MockServer) {
+pub(super) async fn accept_changes(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/me/drive/root"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "root"})))
@@ -60,7 +60,7 @@ fn sent(id: &str, name: &str, body: &[u8]) -> serde_json::Value {
 }
 
 /// Everything that changed OneDrive, as "METHOD path".
-async fn mutations(server: &MockServer) -> Vec<String> {
+pub(super) async fn mutations(server: &MockServer) -> Vec<String> {
     let requests = server.received_requests().await.unwrap();
     requests
         .iter()
@@ -70,7 +70,7 @@ async fn mutations(server: &MockServer) -> Vec<String> {
 }
 
 /// Wait until OneDrive has received `wanted`, however slow the machine is.
-async fn received(server: &MockServer, wanted: &str) {
+pub(super) async fn received(server: &MockServer, wanted: &str) {
     for _ in 0..200 {
         if mutations(server).await.iter().any(|m| m == wanted) {
             return;
@@ -80,10 +80,10 @@ async fn received(server: &MockServer, wanted: &str) {
     panic!("never saw {wanted}: {:?}", mutations(server).await);
 }
 
-struct Watched {
-    temp: tempfile::TempDir,
-    server: MockServer,
-    sync: Arc<SyncEngine>,
+pub(super) struct Watched {
+    pub(super) temp: tempfile::TempDir,
+    pub(super) server: MockServer,
+    pub(super) sync: Arc<SyncEngine>,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -95,7 +95,7 @@ impl Drop for Watched {
 
 impl Watched {
     /// An engine that has synced `doc.txt` ("old") and is watching its folder.
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let server = MockServer::start().await;
         let sync = Arc::new(full_sync_engine(temp.path(), &server.uri()));
@@ -113,14 +113,14 @@ impl Watched {
         this
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.sync.config.sync_dir.join(name)
     }
 
     /// Wait until everything done so far has been handled. Changes settle in
     /// order and are sent one at a time, so once a second marker written after
     /// the first arrives, the pass that held the first is over.
-    async fn settle(&self, tag: &str) {
+    pub(super) async fn settle(&self, tag: &str) {
         for step in ["1", "2"] {
             let name = format!("{tag}{step}");
             let wanted = format!("PUT /me/drive/items/root:/{name}:/content");
@@ -138,14 +138,14 @@ impl Watched {
     }
 
     /// Changes sent to OneDrive, without the markers.
-    async fn sent(&self) -> Vec<String> {
+    pub(super) async fn sent(&self) -> Vec<String> {
         let mut all = mutations(&self.server).await;
         all.retain(|m| !m.contains("ready") && !m.contains("done"));
         all
     }
 }
 
-async fn synced_doc(sync: &SyncEngine, server: &MockServer) -> PathBuf {
+pub(super) async fn synced_doc(sync: &SyncEngine, server: &MockServer) -> PathBuf {
     serve(server, "doc", b"old").await;
     sync.sync_item(&Remote::file("doc", "doc.txt", "e1", b"old").item())
         .await
@@ -160,6 +160,7 @@ async fn send(sync: &SyncEngine, path: &Path, removed: bool) -> LocalChanges {
     let change = LocalChange {
         path: path.to_owned(),
         removed,
+        moved_from: None,
         attempts: 0,
     };
     changes.defer(change, now);
@@ -687,7 +688,9 @@ async fn an_edit_made_while_stopped_is_found_but_nothing_else_is_guessed() {
         .unwrap();
     let now = Instant::now();
     let mut changes = LocalChanges::default();
-    sync.queue_unsent_edits(&mut changes, now).await.unwrap();
+    sync.queue_unsent_edits(&mut changes, None, now)
+        .await
+        .unwrap();
     assert!(changes.waiting().is_empty(), "unchanged files are not read");
     drop(sync);
 
@@ -721,10 +724,14 @@ async fn a_database_without_records_compares_hashes_once() {
     let now = Instant::now();
     let mut changes = LocalChanges::default();
 
-    sync.queue_unsent_edits(&mut changes, now).await.unwrap();
+    sync.queue_unsent_edits(&mut changes, None, now)
+        .await
+        .unwrap();
     assert_eq!(changes.waiting(), [(doc.as_path(), 0)]);
     sync.send_local_changes(&mut changes, now).await;
-    sync.queue_unsent_edits(&mut changes, now).await.unwrap();
+    sync.queue_unsent_edits(&mut changes, None, now)
+        .await
+        .unwrap();
 
     assert!(changes.waiting().is_empty());
     assert!(server.received_requests().await.unwrap().is_empty());

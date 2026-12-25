@@ -236,6 +236,19 @@ deleted only if a delete was reported, it is still missing, and the sync
 directory itself is there. Files moved out of the sync directory stay on
 OneDrive.
 
+A rename inside the sync directory is sent as a move, so the item keeps its ID,
+sharing links and version history. The queue remembers where a path came from,
+through several renames, and changes waiting inside a renamed folder follow it
+and wait until it has moved. The move is sent only if the old path is gone from
+disk and nothing else is tracked at the new one. This keeps an app that saves by
+renaming the original to a backup from moving the item.
+
+The move carries the last known ETag. If OneDrive refuses it, the item is looked
+up: new content does not stop the move, but the row then keeps its old revision
+so that the next delta still downloads that content. If the item was moved or
+deleted on OneDrive, or the name is taken there, it is left alone and the local
+file or folder is sent as new. An unsent edit is uploaded right after the move.
+
 Every download and remote folder is a local change too, so a file is hashed and
 sent only if OneDrive does not already have those bytes, and a tracked folder is
 never created again. New folders are created before their contents, and their
@@ -255,8 +268,8 @@ delta settles it. At startup, and when the kernel drops notifications, tracked
 files whose size or mtime differ from their record are checked and unsent edits
 queued. The first start after an upgrade can therefore read every file once.
 Missing and untracked files are not acted on by that check. Files created,
-deleted or renamed while the daemon was stopped are not sent, nor is a new file
-or a deletion that was still waiting when it stopped.
+deleted or renamed while the daemon was stopped are not sent, nor is a new file,
+rename or deletion that was still waiting when it stopped.
 
 A local delete is sent with the last known ETag. If OneDrive has a newer
 revision, that revision stays and the next delta downloads it. Folders go after

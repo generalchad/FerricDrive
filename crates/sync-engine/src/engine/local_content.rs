@@ -208,7 +208,7 @@ pub(super) async fn set_aside(path: &Path, timestamp: &str) -> std::io::Result<P
 }
 
 /// Same content on both sides, judged without reading the file.
-fn remote_content_unchanged(row: &DbItem, incoming: &DriveItem) -> bool {
+pub(super) fn remote_content_unchanged(row: &DbItem, incoming: &DriveItem) -> bool {
     match (row.quick_xor_hash.as_deref(), incoming.quick_xor_hash()) {
         (Some(known), Some(new)) => known == new,
         _ => matches!(

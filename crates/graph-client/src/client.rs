@@ -958,6 +958,36 @@ impl GraphClient {
         new_name: &str,
     ) -> GraphResult<DriveItem> {
         let url = format!("{}/me/drive/items/{item_id}", self.base_url);
+        self.send_move(&url, item_id, new_parent_id, new_name, None)
+            .await
+    }
+
+    /// Move or rename only if the item still has `if_match` as its ETag, and
+    /// never onto a name that is taken. A newer revision is reported as
+    /// [`GraphError::Conflict`], a taken name as a 409.
+    pub async fn move_item_if_match(
+        &self,
+        item_id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: &str,
+    ) -> GraphResult<DriveItem> {
+        let url = format!(
+            "{}/me/drive/items/{item_id}?@microsoft.graph.conflictBehavior=fail",
+            self.base_url
+        );
+        self.send_move(&url, item_id, new_parent_id, new_name, Some(if_match))
+            .await
+    }
+
+    async fn send_move(
+        &self,
+        url: &str,
+        item_id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> GraphResult<DriveItem> {
         let body = MoveItemRequest {
             parent_reference: MoveParentReference {
                 id: new_parent_id.to_string(),
@@ -968,14 +998,11 @@ impl GraphClient {
         let resp = self
             .request_with_retry(|| async {
                 let token = self.bearer().await?;
-                let resp = self
-                    .http
-                    .patch(&url)
-                    .bearer_auth(&token)
-                    .json(&body)
-                    .send()
-                    .await?;
-                Ok(resp)
+                let mut req = self.http.patch(url).bearer_auth(&token).json(&body);
+                if let Some(etag) = if_match {
+                    req = req.header("If-Match", etag);
+                }
+                Ok(req.send().await?)
             })
             .await?;
         let item: DriveItem = resp.json().await?;
@@ -1331,6 +1358,33 @@ mod http_tests {
 
         let err = client
             .delete_item_if_match("item", Some("e1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GraphError::Conflict));
+    }
+
+    #[tokio::test]
+    async fn a_conditional_move_sends_its_revision_and_never_takes_a_used_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/me/drive/items/item"))
+            .and(header("If-Match", "e1"))
+            .and(wiremock::matchers::query_param(
+                "@microsoft.graph.conflictBehavior",
+                "fail",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "parentReference": {"id": "parent"}, "name": "new",
+            })))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = test_client(&server.uri(), dir.path());
+
+        let err = client
+            .move_item_if_match("item", "parent", "new", "e1")
             .await
             .unwrap_err();
         assert!(matches!(err, GraphError::Conflict));

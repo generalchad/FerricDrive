@@ -5,8 +5,11 @@
 //! nothing on OneDrive is removed unless this device knew its latest revision.
 
 use super::local_content::{current_size_and_mtime, exists};
+use super::local_renames::{folders_from, Rename};
 use super::uploads::{failure_reason, retry_delay, MAX_ATTEMPTS};
 use super::*;
+use crate::watcher::rebase_origin;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// Wait before trying again when nothing can be sent at all.
@@ -22,6 +25,15 @@ enum Failure {
     /// so it costs no attempt, and the rest of the pass would fail the same.
     Everything(Duration),
     This,
+}
+
+/// What else has to be looked at once a change has been sent.
+#[derive(Default)]
+struct FollowUp {
+    /// Folders whose contents nothing reports.
+    list: Vec<PathBuf>,
+    /// A folder whose rows moved from the first path to the second.
+    moved: Option<(PathBuf, PathBuf)>,
 }
 
 fn classify(error: &anyhow::Error) -> Failure {
@@ -56,7 +68,7 @@ impl SyncEngine {
     }
 
     /// Queue tracked files that are not the bytes last synced, for edits made
-    /// while nothing was watching.
+    /// while nothing was watching. `below` limits this to one folder.
     ///
     /// Size and mtime only pick candidates; the hash decides later. Files that
     /// are missing or untracked are left alone: without an event there is no
@@ -65,9 +77,13 @@ impl SyncEngine {
     pub(super) async fn queue_unsent_edits(
         &self,
         changes: &mut LocalChanges,
+        below: Option<&Path>,
         now: Instant,
     ) -> anyhow::Result<()> {
         for file in self.db.tracked_files().await? {
+            if below.is_some_and(|folder| !file.path.starts_with(folder)) {
+                continue;
+            }
             if file.recorded.is_none() && !file.has_remote_hash {
                 // Nothing to compare with, so nothing says it was edited.
                 continue;
@@ -83,16 +99,30 @@ impl SyncEngine {
     /// Send every settled local change to OneDrive. What cannot be sent now
     /// goes back to `changes`.
     pub(super) async fn send_local_changes(&self, changes: &mut LocalChanges, now: Instant) {
-        let mut batch = changes.take_ready(now).into_iter();
-        while let Some(mut change) = batch.next() {
+        let mut batch = VecDeque::from(changes.take_ready(now));
+        while let Some(mut change) = batch.pop_front() {
             if self.is_paused().await {
                 changes.defer(change, now);
                 break;
             }
-            let mut new_folders = Vec::new();
-            let result = self.send_local_change(&change, &mut new_folders).await;
+            if changes.waits_for_folder(&change.path) {
+                changes.defer(change, now);
+                continue;
+            }
+            let mut follow_up = FollowUp::default();
+            let result = self.send_local_change(&change, &mut follow_up).await;
+            if let Some((from, to)) = follow_up.moved {
+                changes.folder_moved(&from, &to);
+                for later in &mut batch {
+                    rebase_origin(&mut later.moved_from, &from, &to);
+                }
+                // The watch on the folder was replaced along with its name.
+                if let Err(e) = self.queue_unsent_edits(changes, Some(&to), now).await {
+                    warn!("Could not check a renamed folder for unsent edits: {e}");
+                }
+            }
             // Nothing is reported for files that arrived with their folder.
-            for folder in new_folders {
+            for folder in follow_up.list {
                 match std::fs::read_dir(&folder) {
                     Ok(entries) => {
                         for entry in entries.flatten() {
@@ -108,7 +138,7 @@ impl SyncEngine {
                 Failure::Everything(delay) => {
                     debug!("Local changes wait: OneDrive cannot be reached");
                     changes.defer(change, now + delay);
-                    for rest in batch.by_ref() {
+                    for rest in batch.drain(..) {
                         changes.defer(rest, now + delay);
                     }
                 }
@@ -141,10 +171,15 @@ impl SyncEngine {
             "Could not send a local change (attempt {}): {reason}",
             change.attempts
         );
-        if let Ok(Some(row)) = self.db.get_item_by_path(&change.path).await {
-            let state = SyncState::Error(reason.clone());
-            if let Err(e) = self.db.set_sync_state(&row.id, &state).await {
-                warn!("Could not mark a failed item: {e}");
+        // A rename that failed left the row under its old path.
+        for path in [Some(&change.path), change.moved_from.as_ref()] {
+            let Some(path) = path else { continue };
+            if let Ok(Some(row)) = self.db.get_item_by_path(path).await {
+                let state = SyncState::Error(reason.clone());
+                if let Err(e) = self.db.set_sync_state(&row.id, &state).await {
+                    warn!("Could not mark a failed item: {e}");
+                }
+                break;
             }
         }
         let name = change.path.file_name().unwrap_or_default();
@@ -166,7 +201,7 @@ impl SyncEngine {
     async fn send_local_change(
         &self,
         change: &LocalChange,
-        new_folders: &mut Vec<PathBuf>,
+        follow_up: &mut FollowUp,
     ) -> anyhow::Result<()> {
         let path = change.path.as_path();
         if !self.is_sendable(path) {
@@ -175,11 +210,26 @@ impl SyncEngine {
         let real_dir = tokio::fs::symlink_metadata(path)
             .await
             .is_ok_and(|m| m.is_dir());
+        if let (Some(from), true) = (&change.moved_from, exists(path).await) {
+            if let Some(parent) = path.parent() {
+                self.ensure_folders(parent, &mut follow_up.list).await?;
+            }
+            match self.send_local_rename(from, path).await? {
+                Rename::Sent if real_dir => {
+                    follow_up.moved = Some((from.clone(), path.to_owned()));
+                    return Ok(());
+                }
+                // Its contents are sent as new, below folders that may exist.
+                Rename::Refused if real_dir => follow_up.list.extend(folders_from(path)),
+                // An unsent edit travels with its file.
+                _ => {}
+            }
+        }
         if real_dir {
-            self.ensure_folders(path, new_folders).await?;
+            self.ensure_folders(path, &mut follow_up.list).await?;
         } else if path.is_file() {
             if let Some(parent) = path.parent() {
-                self.ensure_folders(parent, new_folders).await?;
+                self.ensure_folders(parent, &mut follow_up.list).await?;
             }
             self.upload_if_unsent(path).await?;
         } else if change.removed {

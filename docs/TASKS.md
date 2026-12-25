@@ -24,7 +24,7 @@ work exists. Historical completed notes remain in `DEVLOG.md`.
 | OAuth/browser/device code | `crates/graph-client/src/auth.rs`, `pkce.rs`, `setup.rs` |
 | Config/defaults | `crates/sync-engine/src/config.rs`, `crates/flyout/src/settings.rs` |
 | Delta/reconciliation | `crates/sync-engine/src/engine/delta.rs` |
-| Local watcher/full sync | `crates/sync-engine/src/engine/local.rs`, `local_changes.rs`, `local_content.rs`, `watcher.rs`, `db/local_files.rs` |
+| Local watcher/full sync | `crates/sync-engine/src/engine/local.rs`, `local_changes.rs`, `local_renames.rs`, `local_content.rs`, `watcher.rs`, `db/local_files.rs` |
 | Retry/upload | `crates/sync-engine/src/engine/uploads.rs`, `db.rs` |
 | Cache/pin/unpin | `crates/sync-engine/src/engine/cache.rs`, `pin.rs` |
 | FUSE operations | `crates/vfs/src/filesystem.rs`, `mount.rs`, `pending.rs` |
@@ -113,21 +113,23 @@ and protected cache contents survive. Investigate sustained growth.
 
 [CONTEXT](CONTEXT.md#full-local-sync) describes the current rules.
 
-### S1. Send local renames and moves as moves
+### S1. Decide what moving a file out of the sync directory means
 
-Renaming a tracked file or folder uploads it under the new name and leaves
-the old item on OneDrive. A file moved out of the sync directory, including to
-the desktop trash, also stays there. No bytes are lost, but the old item is
-downloaded again by the next full listing.
+Renames and moves inside the sync directory are sent as moves. A file or folder
+moved out of it, including to the desktop trash, stays on OneDrive and is
+downloaded again by the next full listing. No bytes are lost.
 
-Decide first whether moving a file out of the sync directory means deleting it
-from OneDrive. The watcher reports both ends of a rename inside the directory,
-so the move can keep the item ID, sharing links and version history through
-`GraphClient::move_item`, which needs an `If-Match` precondition.
+Decide whether this deletes the item from OneDrive. If so, send it like any
+other local delete, with the last known ETag. The watcher reports only the old
+name for these, and a file renamed into an excluded name or an unselected
+folder is the same case.
 
-**Done when** renames and moves of files and folders keep their item IDs, an
-unsent edit travels with its file, a name taken on OneDrive loses neither side,
-and an app that saves by renaming does not move the original item.
+Renaming onto a file that is already synced sends the new content to that item
+and leaves the renamed one on OneDrive as well. Settle it with the same
+decision, since it also means deleting an item whose file still exists.
+
+**Done when** the decision is recorded, and moving out, to the trash and onto a
+synced file each have a test, including a newer revision on OneDrive.
 
 ### S2. Notice files created or deleted while the daemon was stopped
 
@@ -150,7 +152,8 @@ Compare the exported copy privately before resuming.
 - Test large drives, many small files, and nested selected folders.
 - Install, upgrade, uninstall, and purge on a clean Linux user account.
 - In full local sync, verify against a real drive that a delete with an outdated
-  ETag and a folder create under an existing name are refused as in the mocks.
+  ETag and a folder create under an existing name are refused as in the mocks,
+  and that a move with an outdated ETag or onto a taken name is too.
 - Verify Dolphin overlays and service menus on supported KDE releases.
 
 These require human/operator confirmation; automated tests are necessary but
