@@ -10,10 +10,10 @@ impl SyncEngine {
         tokio::fs::create_dir_all(&sync_dir).await?;
 
         let mut watcher = LocalWatcher::new(&sync_dir)?;
-        let mut debouncer = EventDebouncer::new();
+        let mut changes = LocalChanges::default();
 
         loop {
-            // Wait up to 100ms for an event, then check debounce.
+            // Wait up to 100ms for an event, then check what has settled.
             match tokio::time::timeout(std::time::Duration::from_millis(100), watcher.events.recv())
                 .await
             {
@@ -21,23 +21,16 @@ impl SyncEngine {
                     if self.is_paused().await {
                         continue;
                     }
-                    let ready = debouncer.feed(event);
-                    for ev in ready {
-                        self.handle_local_event(ev).await;
-                    }
+                    changes.feed(&event, Instant::now());
                 }
                 Ok(None) => {
                     warn!("Local watcher channel closed (notify backend died?) — exiting loop");
                     break;
                 }
-                Err(_) => {
-                    // Timeout — drain debouncer
-                    let now = Instant::now();
-                    let ready = debouncer.drain_ready(now);
-                    for ev in ready {
-                        self.handle_local_event(ev).await;
-                    }
-                }
+                Err(_) => {}
+            }
+            for change in changes.take_ready(Instant::now()) {
+                self.handle_local_change(&change).await;
             }
         }
         Ok(())
@@ -153,59 +146,11 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Handle a local filesystem event (create/modify/delete/rename).
-    pub async fn handle_local_event(&self, event: notify::Event) {
-        if self.is_paused().await {
-            return;
+    pub(super) async fn upload_directory(&self, path: &Path) -> anyhow::Result<()> {
+        // OneDrive already has it. Creating it again would make a renamed copy.
+        if self.db.get_item_by_path(path).await?.is_some() {
+            return Ok(());
         }
-
-        for path in &event.paths {
-            // A rename event carries both names, so the watcher's own filter
-            // lets through a temporary or staging name paired with a real one.
-            let transient = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(crate::watcher::is_transient_name);
-            if transient || self.is_excluded(path) || !self.is_selected(path) {
-                continue;
-            }
-
-            if EventDebouncer::is_create_or_modify(&event.kind) {
-                if path.is_file() {
-                    info!("Local change detected: {:?}", path);
-                    if let Err(e) = self.upload_item(path).await {
-                        error!("Upload failed for {:?}: {e}", path);
-                        if let Err(e) = self
-                            .event_tx
-                            .send(SyncEvent::Error(format!("Upload failed for {path:?}: {e}")))
-                        {
-                            warn!("Failed to send Error event: {e}");
-                        }
-                    }
-                } else if path.is_dir() {
-                    if let Err(e) = self.upload_directory(path).await {
-                        error!("Folder create failed for {:?}: {e}", path);
-                    }
-                }
-            } else if EventDebouncer::is_remove(&event.kind) {
-                debug!("Local delete: {:?}", path);
-                if let Ok(Some(db_item)) = self.db.get_item_by_path(path).await {
-                    match self.graph.delete_item(&db_item.id).await {
-                        Ok(_) => {
-                            if let Err(e) = self.db.delete_item(&db_item.id).await {
-                                warn!("Failed to delete DB item {}: {e}", db_item.id);
-                            }
-                        }
-                        Err(e) => {
-                            error!("Remote delete failed for {}: {e}", db_item.id);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    async fn upload_directory(&self, path: &Path) -> anyhow::Result<()> {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -247,12 +192,10 @@ mod tests {
         let path = config.sync_dir.join("Work-old/document");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"local").unwrap();
-        for kind in [
-            notify::EventKind::Create(notify::event::CreateKind::File),
-            notify::EventKind::Remove(notify::event::RemoveKind::File),
-        ] {
+        for removed in [false, true] {
+            let path = path.clone();
             engine
-                .handle_local_event(notify::Event::new(kind).add_path(path.clone()))
+                .handle_local_change(&LocalChange { path, removed })
                 .await;
         }
         assert!(engine.upload_item(&path).await.is_err());

@@ -226,9 +226,23 @@ configured limit.
 ### Full local sync
 
 With `on_demand = false`, the sync directory contains downloaded files and the
-local watcher observes ordinary filesystem changes. It debounces create/modify
-activity and uploads selected, non-excluded files. Deletes and folder creates
-are sent through Graph. This mode does not mount FUSE.
+local watcher observes ordinary filesystem changes, uploading selected,
+non-excluded files. This mode does not mount FUSE.
+
+A filesystem event only queues its path. Once the path has been quiet for half
+a second the disk and the tracked row decide what to send, because a save can
+arrive as open, modify, close or as delete, create. A path is treated as
+deleted only if a delete was reported, it is still missing, and the sync
+directory itself is there. Files moved out of the sync directory stay on
+OneDrive.
+
+A local delete is sent with the last known ETag. If OneDrive has a newer
+revision, that revision stays and the next delta downloads it. Folders go after
+their contents, and only once OneDrive lists them as empty: a folder holding
+items this device never had, or excludes, is kept and created again locally. A
+refused delete keeps its row with an error. `local_layout` is held while the
+engine itself moves or removes local copies of items that still exist on
+OneDrive, so the watcher cannot mistake that for a deletion.
 
 The sync directory holds the user's real files, so one rule governs every
 remote change: local bytes are replaced or removed only when OneDrive can give

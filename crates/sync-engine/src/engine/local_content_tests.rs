@@ -768,7 +768,14 @@ async fn staging_files_are_never_uploaded() {
     )))
     .add_path(staging)
     .add_path(sync.config.sync_dir.join("gone.txt"));
-    sync.handle_local_event(rename).await;
+    let mut changes = LocalChanges::default();
+    changes.feed(&rename, Instant::now());
+    let later = Instant::now() + std::time::Duration::from_secs(5);
+    let settled = changes.take_ready(later);
+    assert_eq!(settled.len(), 2);
+    for change in settled {
+        sync.handle_local_change(&change).await;
+    }
 
     assert!(server.received_requests().await.unwrap().is_empty());
 }

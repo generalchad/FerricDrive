@@ -897,24 +897,30 @@ impl GraphClient {
     }
 
     pub async fn delete_item(&self, item_id: &str) -> GraphResult<()> {
+        self.delete_item_if_match(item_id, None).await
+    }
+
+    /// Delete, optionally only if the item still has `if_match` as its ETag.
+    /// A newer revision answers 412, reported as [`GraphError::Conflict`], and
+    /// stays on OneDrive.
+    pub async fn delete_item_if_match(
+        &self,
+        item_id: &str,
+        if_match: Option<&str>,
+    ) -> GraphResult<()> {
         let url = format!("{}/me/drive/items/{item_id}", self.base_url);
-        let resp = self
-            .request_with_retry(|| async {
-                let token = self.bearer().await?;
-                let resp = self.http.delete(&url).bearer_auth(&token).send().await?;
-                Ok(resp)
-            })
-            .await?;
-        // 204 = success for delete
-        if resp.status().as_u16() == 204 || resp.status().is_success() {
-            info!("Deleted item {item_id}");
-            return Ok(());
-        }
-        // request_with_retry already checked for errors, but handle edge cases
-        Err(GraphError::Api {
-            status: resp.status().as_u16(),
-            message: resp.status().canonical_reason().unwrap_or("unknown").into(),
+        // Anything but a success status is already an error here.
+        self.request_with_retry(|| async {
+            let token = self.bearer().await?;
+            let mut req = self.http.delete(&url).bearer_auth(&token);
+            if let Some(etag) = if_match {
+                req = req.header("If-Match", etag);
+            }
+            Ok(req.send().await?)
         })
+        .await?;
+        info!("Deleted item {item_id}");
+        Ok(())
     }
 
     pub async fn move_item(
@@ -1280,6 +1286,26 @@ mod http_tests {
         let client = test_client(&server.uri(), dir.path());
         let err = client.get_drive_root().await.unwrap_err();
         assert!(matches!(err, GraphError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn a_conditional_delete_sends_its_revision_and_reports_a_newer_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/me/drive/items/item"))
+            .and(header("If-Match", "e1"))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = test_client(&server.uri(), dir.path());
+
+        let err = client
+            .delete_item_if_match("item", Some("e1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GraphError::Conflict));
     }
 
     #[tokio::test]

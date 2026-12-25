@@ -229,6 +229,9 @@ impl SyncEngine {
         // Only now: a later entry in this delta can move an item back in. What
         // moved out follows the remote-delete rule, so clean local copies do
         // not linger as untracked files that would be uploaded again.
+        // These items still exist on OneDrive, so the watcher must not see their
+        // local copies gone while the rows are still here.
+        let _layout = self.local_layout.lock().await;
         if !self.config.on_demand {
             for id in &outside {
                 if protected.contains(id) {

@@ -221,6 +221,7 @@ impl SyncEngine {
         item: &DriveItem,
         new: &Path,
     ) -> anyhow::Result<()> {
+        let _layout = self.local_layout.lock().await;
         let lock = self.item_lock(&item.id);
         let _guard = lock.lock().await;
         let Some(row) = self

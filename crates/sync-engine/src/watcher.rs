@@ -1,5 +1,8 @@
 use anyhow::Result;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{
+    event::{AccessKind, AccessMode},
+    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -71,143 +74,150 @@ pub fn is_transient_name(name: &str) -> bool {
         || IGNORED_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Debouncer that collapses rapid-fire events on the same path into one.
-pub struct EventDebouncer {
-    pending: HashMap<PathBuf, (Event, Instant)>,
-    debounce: Duration,
+/// A path that settled after one or more filesystem events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalChange {
+    pub path: PathBuf,
+    /// The path was deleted at some point. Only this makes a missing file a
+    /// deletion: a path can also be missing because it was renamed.
+    pub removed: bool,
 }
 
-impl EventDebouncer {
-    pub fn new() -> Self {
-        Self {
-            pending: HashMap::new(),
-            debounce: Duration::from_millis(DEBOUNCE_MS),
-        }
-    }
+struct Pending {
+    removed: bool,
+    due: Instant,
+}
 
-    /// Feed an event in. Returns events that have passed the debounce window.
-    ///
-    /// For a burst of events on the same path (Create → Modify → Access(Close(Write))),
-    /// we keep the FIRST event kind (usually Create or Modify, which are actionable)
-    /// but update the timestamp on every subsequent event to extend the debounce window
-    /// until the burst settles. This prevents the final Access(Close(Write)) event from
-    /// silently replacing an actionable Create/Modify event.
-    pub fn feed(&mut self, event: Event) -> Vec<Event> {
-        let now = Instant::now();
+/// Paths waiting for their burst of events to settle.
+///
+/// Events only say that something happened to a path. A save can arrive as
+/// open, modify, close or as delete, create, so no single event of a burst may
+/// decide the outcome. Whoever takes a path looks at the disk instead.
+#[derive(Default)]
+pub struct LocalChanges {
+    pending: HashMap<PathBuf, Pending>,
+}
+
+impl LocalChanges {
+    /// Queue the paths of an event, restarting their debounce window.
+    pub fn feed(&mut self, event: &Event, now: Instant) {
+        // Reading a file reports open and close too. Only a close after
+        // writing says anything about the content.
+        if matches!(event.kind, EventKind::Access(kind)
+            if kind != AccessKind::Close(AccessMode::Write))
+        {
+            return;
+        }
         for path in &event.paths {
-            let entry = self
-                .pending
-                .entry(path.clone())
-                .or_insert_with(|| (event.clone(), now));
-            // Always extend the debounce window on each new event for this path.
-            entry.1 = now;
+            let due = now + Duration::from_millis(DEBOUNCE_MS);
+            let entry = self.pending.entry(path.clone()).or_insert(Pending {
+                removed: false,
+                due,
+            });
+            entry.removed |= event.kind.is_remove();
+            entry.due = due;
         }
-        self.drain_ready(now)
     }
 
-    /// Check for any events that have waited long enough.
-    pub fn drain_ready(&mut self, now: Instant) -> Vec<Event> {
-        let debounce = self.debounce;
+    /// Take every settled path: first those to create or update, parents
+    /// before their contents, then deletions, contents before their parents.
+    pub fn take_ready(&mut self, now: Instant) -> Vec<LocalChange> {
         let mut ready = Vec::new();
-        self.pending.retain(|_, (event, inserted_at)| {
-            if now.duration_since(*inserted_at) >= debounce {
-                ready.push(event.clone());
-                false
-            } else {
-                true
+        self.pending.retain(|path, entry| {
+            let settled = entry.due <= now;
+            if settled {
+                ready.push(LocalChange {
+                    path: path.clone(),
+                    removed: entry.removed,
+                });
             }
+            !settled
+        });
+        ready.sort_by(|a, b| match (a.removed, b.removed) {
+            (true, true) => b.path.cmp(&a.path),
+            (false, false) => a.path.cmp(&b.path),
+            (a, b) => a.cmp(&b),
         });
         ready
-    }
-
-    /// Flush everything regardless of debounce (e.g. on shutdown).
-    pub fn flush(&mut self) -> Vec<Event> {
-        self.pending.drain().map(|(_, (ev, _))| ev).collect()
-    }
-
-    pub fn is_create_or_modify(kind: &EventKind) -> bool {
-        // Match all Create and Modify variants. In notify 6 on Linux, atomic saves
-        // (LibreOffice, vim, etc.) generate Modify(Name(To)) which is covered by
-        // the Modify(_) arm.
-        matches!(kind, EventKind::Create(_) | EventKind::Modify(_))
-    }
-
-    pub fn is_remove(kind: &EventKind) -> bool {
-        matches!(kind, EventKind::Remove(_))
-    }
-}
-
-impl Default for EventDebouncer {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind};
+    use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind};
+
+    const MODIFY: EventKind = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+    const CREATE: EventKind = EventKind::Create(CreateKind::File);
+    const REMOVE: EventKind = EventKind::Remove(RemoveKind::File);
+    const OPEN: EventKind = EventKind::Access(AccessKind::Open(AccessMode::Any));
 
     fn event(kind: EventKind, path: &str) -> Event {
         Event::new(kind).add_path(PathBuf::from(path))
     }
 
-    #[test]
-    fn burst_on_same_path_coalesces_to_first_kind() {
-        let mut d = EventDebouncer::new();
-        let create = event(EventKind::Create(CreateKind::File), "/a.txt");
-        let modify = event(EventKind::Modify(ModifyKind::Any), "/a.txt");
-
-        assert!(d.feed(create).is_empty());
-        assert!(d.feed(modify).is_empty());
-
-        // After the debounce window, exactly one event drains — the first kind.
-        let later = Instant::now() + Duration::from_millis(DEBOUNCE_MS + 1);
-        let ready = d.drain_ready(later);
-        assert_eq!(ready.len(), 1);
-        assert!(matches!(ready[0].kind, EventKind::Create(_)));
+    /// Feed a burst at one instant and take what settles afterwards.
+    fn settle(events: &[Event]) -> Vec<(String, bool)> {
+        let mut changes = LocalChanges::default();
+        let now = Instant::now();
+        for event in events {
+            changes.feed(event, now);
+        }
+        assert!(
+            changes.take_ready(now).is_empty(),
+            "still inside the window"
+        );
+        let ready = changes.take_ready(now + Duration::from_millis(DEBOUNCE_MS));
+        assert!(changes.pending.is_empty());
+        ready
+            .into_iter()
+            .map(|c| (c.path.to_str().unwrap().to_owned(), c.removed))
+            .collect()
     }
 
     #[test]
-    fn events_within_window_are_held() {
-        let mut d = EventDebouncer::new();
-        let ready = d.feed(event(EventKind::Create(CreateKind::File), "/a.txt"));
-        assert!(ready.is_empty());
-        // Draining immediately returns nothing — the window hasn't passed.
-        assert!(d.drain_ready(Instant::now()).is_empty());
+    fn an_open_before_the_write_does_not_hide_it() {
+        assert_eq!(
+            settle(&[event(OPEN, "/a"), event(MODIFY, "/a")]),
+            [("/a".into(), false)]
+        );
     }
 
     #[test]
-    fn distinct_paths_drain_independently() {
-        let mut d = EventDebouncer::new();
-        d.feed(event(EventKind::Create(CreateKind::File), "/a.txt"));
-        d.feed(event(EventKind::Create(CreateKind::File), "/b.txt"));
-        let later = Instant::now() + Duration::from_millis(DEBOUNCE_MS + 1);
-        assert_eq!(d.drain_ready(later).len(), 2);
+    fn reading_a_file_is_not_a_change() {
+        let close = EventKind::Access(AccessKind::Close(AccessMode::Read));
+        assert!(settle(&[event(OPEN, "/a"), event(close, "/a")]).is_empty());
     }
 
     #[test]
-    fn flush_returns_everything_regardless_of_window() {
-        let mut d = EventDebouncer::new();
-        d.feed(event(EventKind::Create(CreateKind::File), "/a.txt"));
-        assert_eq!(d.flush().len(), 1);
-        assert!(d.flush().is_empty());
+    fn a_removal_is_remembered_whatever_surrounds_it() {
+        for burst in [[REMOVE, CREATE], [CREATE, REMOVE]] {
+            let events = burst.map(|kind| event(kind, "/a"));
+            assert_eq!(settle(&events), [("/a".into(), true)]);
+        }
     }
 
     #[test]
-    fn kind_classification() {
-        assert!(EventDebouncer::is_create_or_modify(&EventKind::Create(
-            CreateKind::File
-        )));
-        assert!(EventDebouncer::is_create_or_modify(&EventKind::Modify(
-            ModifyKind::Any
-        )));
-        assert!(!EventDebouncer::is_create_or_modify(&EventKind::Remove(
-            RemoveKind::File
-        )));
-        assert!(EventDebouncer::is_remove(&EventKind::Remove(
-            RemoveKind::File
-        )));
+    fn a_new_event_extends_the_window() {
+        let mut changes = LocalChanges::default();
+        let start = Instant::now();
+        let window = Duration::from_millis(DEBOUNCE_MS);
+        changes.feed(&event(MODIFY, "/a"), start);
+        changes.feed(&event(MODIFY, "/a"), start + window / 2);
+        assert!(changes.take_ready(start + window).is_empty());
+        assert_eq!(changes.take_ready(start + window * 3 / 2).len(), 1);
+    }
+
+    #[test]
+    fn parents_are_created_first_and_deleted_last() {
+        let paths = settle(&[
+            event(REMOVE, "/old"),
+            event(CREATE, "/new/file"),
+            event(REMOVE, "/old/file"),
+            event(CREATE, "/new"),
+        ]);
+        let order: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(order, ["/new", "/new/file", "/old/file", "/old"]);
     }
 
     #[test]

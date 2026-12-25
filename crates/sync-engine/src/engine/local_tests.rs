@@ -1,0 +1,370 @@
+//! Full local sync: what local changes send to OneDrive. The watcher tests use
+//! real filesystem events, because their order is what has gone wrong before.
+use super::local_content_tests::{folder, full_sync_engine, names, serve, Remote};
+use super::*;
+use serde_json::json;
+use std::fs;
+use std::io::Write;
+use std::time::Duration;
+use wiremock::{
+    matchers::{method, path},
+    Mock, MockServer, Request, ResponseTemplate,
+};
+
+const DOC: &str = "/me/drive/items/doc";
+const DOC_CONTENT: &str = "/me/drive/items/root:/doc.txt:/content";
+
+/// A drive that accepts uploads, folder creates and deletes.
+async fn accept_changes(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "root"})))
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(|request: &Request| {
+            let name = request
+                .url
+                .path()
+                .rsplit('/')
+                .nth(1)
+                .unwrap()
+                .trim_end_matches(':');
+            let id = if name == "doc.txt" { "doc" } else { name };
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::to_value(sent(id, name, &request.body)).unwrap())
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(server)
+        .await;
+}
+
+fn sent(id: &str, name: &str, body: &[u8]) -> serde_json::Value {
+    json!({
+        "id": id, "name": name, "eTag": "sent", "size": body.len(),
+        "file": {"hashes": {"quickXorHash": crate::quickxor::QuickXorHash::hash(body)}},
+        "parentReference": {"id": "root", "path": "/drive/root:"},
+    })
+}
+
+/// Everything that changed OneDrive, as "METHOD path".
+async fn mutations(server: &MockServer) -> Vec<String> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|r| r.method.as_str() != "GET")
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect()
+}
+
+/// Wait until OneDrive has received `wanted`, however slow the machine is.
+async fn received(server: &MockServer, wanted: &str) {
+    for _ in 0..200 {
+        if mutations(server).await.iter().any(|m| m == wanted) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never saw {wanted}: {:?}", mutations(server).await);
+}
+
+struct Watched {
+    temp: tempfile::TempDir,
+    server: MockServer,
+    sync: Arc<SyncEngine>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Watched {
+    /// An engine that has synced `doc.txt` ("old") and is watching its folder.
+    async fn start() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let sync = Arc::new(full_sync_engine(temp.path(), &server.uri()));
+        synced_doc(&sync, &server).await;
+        accept_changes(&server).await;
+        let task = tokio::spawn(Arc::clone(&sync).local_watcher_loop());
+        let this = Watched {
+            temp,
+            server,
+            sync,
+            task,
+        };
+        // The watch is up once a new file is noticed.
+        this.settle("ready").await;
+        this
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.sync.config.sync_dir.join(name)
+    }
+
+    /// Wait until everything done so far has been handled. Changes settle in
+    /// order and are sent one at a time, so once a second marker written after
+    /// the first arrives, the pass that held the first is over.
+    async fn settle(&self, tag: &str) {
+        for step in ["1", "2"] {
+            let name = format!("{tag}{step}");
+            let wanted = format!("PUT /me/drive/items/root:/{name}:/content");
+            // Written again if missed: the watch may not be up yet.
+            while !mutations(&self.server).await.contains(&wanted) {
+                fs::write(self.path(&name), b"marker").unwrap();
+                for _ in 0..40 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if mutations(&self.server).await.contains(&wanted) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Changes sent to OneDrive, without the markers.
+    async fn sent(&self) -> Vec<String> {
+        let mut all = mutations(&self.server).await;
+        all.retain(|m| !m.contains("ready") && !m.contains("done"));
+        all
+    }
+}
+
+async fn synced_doc(sync: &SyncEngine, server: &MockServer) -> PathBuf {
+    serve(server, "doc", b"old").await;
+    sync.sync_item(&Remote::file("doc", "doc.txt", "e1", b"old").item())
+        .await
+        .unwrap();
+    sync.config.sync_dir.join("doc.txt")
+}
+
+async fn delete(sync: &SyncEngine, path: &Path) {
+    let path = path.to_owned();
+    let removed = true;
+    sync.handle_local_change(&LocalChange { path, removed })
+        .await;
+}
+
+#[tokio::test]
+async fn an_edit_made_in_place_is_uploaded() {
+    let watched = Watched::start().await;
+    let mut doc = fs::OpenOptions::new()
+        .append(true)
+        .open(watched.path("doc.txt"))
+        .unwrap();
+    doc.write_all(b"+more").unwrap();
+    drop(doc);
+
+    received(&watched.server, &format!("PUT {DOC_CONTENT}")).await;
+    let requests = watched.server.received_requests().await.unwrap();
+    let upload = requests
+        .iter()
+        .find(|r| r.url.path() == DOC_CONTENT)
+        .unwrap();
+    assert_eq!(upload.body, b"old+more");
+    assert_eq!(upload.headers.get("if-match").unwrap(), "e1");
+}
+
+#[tokio::test]
+async fn a_file_deleted_and_recreated_is_uploaded_not_deleted() {
+    let watched = Watched::start().await;
+    let doc = watched.path("doc.txt");
+    fs::remove_file(&doc).unwrap();
+    fs::write(&doc, b"new").unwrap();
+
+    received(&watched.server, &format!("PUT {DOC_CONTENT}")).await;
+    watched.settle("done").await;
+    assert_eq!(watched.sent().await, [format!("PUT {DOC_CONTENT}")]);
+    assert_eq!(fs::read(doc).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn deleting_a_file_deletes_the_revision_this_device_had() {
+    let watched = Watched::start().await;
+    fs::remove_file(watched.path("doc.txt")).unwrap();
+
+    received(&watched.server, &format!("DELETE {DOC}")).await;
+    let requests = watched.server.received_requests().await.unwrap();
+    let delete = requests
+        .iter()
+        .find(|r| r.method.as_str() == "DELETE")
+        .unwrap();
+    assert_eq!(delete.headers.get("if-match").unwrap(), "e1");
+}
+
+#[tokio::test]
+async fn a_file_moved_out_of_the_sync_folder_is_not_deleted_from_onedrive() {
+    let watched = Watched::start().await;
+    fs::rename(watched.path("doc.txt"), watched.temp.path().join("doc.txt")).unwrap();
+    watched.settle("done").await;
+    assert!(watched.sent().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_newer_remote_revision_survives_a_local_delete_and_comes_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let doc = synced_doc(&sync, &server).await;
+    fs::remove_file(&doc).unwrap();
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(412))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut events = sync.subscribe();
+
+    delete(&sync, &doc).await;
+
+    assert!(matches!(events.try_recv(), Ok(SyncEvent::Error(_))));
+    let row = sync.db.get_item_by_id("doc").await.unwrap().unwrap();
+    assert!(matches!(row.sync_state, SyncState::Error(_)));
+    serve(&server, "doc", b"theirs").await;
+    sync.sync_item(&Remote::file("doc", "doc.txt", "e2", b"theirs").item())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&doc).unwrap(), b"theirs");
+}
+
+#[tokio::test]
+async fn a_refused_delete_keeps_the_row_and_an_already_deleted_one_drops_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let doc = synced_doc(&sync, &server).await;
+    fs::remove_file(&doc).unwrap();
+    for (status, kept) in [(403, true), (404, false)] {
+        server.reset().await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        delete(&sync, &doc).await;
+        let row = sync.db.get_item_by_id("doc").await.unwrap();
+        assert_eq!(row.is_some(), kept, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_sync_folder_deletes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let doc = synced_doc(&sync, &server).await;
+    server.reset().await;
+    fs::remove_dir_all(&sync.config.sync_dir).unwrap();
+
+    delete(&sync, &doc).await;
+
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(sync.db.get_item_by_id("doc").await.unwrap().is_some());
+}
+
+/// The engine removes a local copy before its row when an item leaves the
+/// selected folders. The item is still on OneDrive and must stay there.
+#[tokio::test]
+async fn a_copy_the_engine_is_removing_is_not_deleted_from_onedrive() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = Arc::new(full_sync_engine(temp.path(), &server.uri()));
+    let doc = synced_doc(&sync, &server).await;
+    server.reset().await;
+
+    let layout = sync.local_layout.lock().await;
+    fs::remove_file(&doc).unwrap();
+    let watcher = tokio::spawn({
+        let (sync, doc) = (Arc::clone(&sync), doc.clone());
+        async move { delete(&sync, &doc).await }
+    });
+    tokio::task::yield_now().await;
+    sync.db.delete_item("doc").await.unwrap();
+    drop(layout);
+    watcher.await.unwrap();
+
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// `Dir` with `a.txt` tracked in it, then deleted locally.
+async fn deleted_folder(sync: &SyncEngine, server: &MockServer) -> PathBuf {
+    serve(server, "a", b"a").await;
+    sync.sync_item(&folder("dir", "Dir", "")).await.unwrap();
+    let mut file = Remote::file("a", "a.txt", "e1", b"a");
+    file.parent = "Dir";
+    sync.sync_item(&file.item()).await.unwrap();
+    let dir = sync.config.sync_dir.join("Dir");
+    fs::remove_dir_all(&dir).unwrap();
+    server.reset().await;
+    dir
+}
+
+async fn children(server: &MockServer, items: serde_json::Value) {
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/dir/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": items})))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_deleted_folder_goes_once_onedrive_says_it_is_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let dir = deleted_folder(&sync, &server).await;
+    accept_changes(&server).await;
+    children(&server, json!([])).await;
+
+    // Out of order: the folder waits for what is tracked inside it.
+    delete(&sync, &dir).await;
+    assert!(mutations(&server).await.is_empty());
+    assert!(!dir.exists());
+
+    delete(&sync, &dir.join("a.txt")).await;
+    delete(&sync, &dir).await;
+    assert_eq!(
+        mutations(&server).await,
+        ["DELETE /me/drive/items/a", "DELETE /me/drive/items/dir"]
+    );
+    assert!(sync.db.get_item_by_id("dir").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_deleted_folder_with_unseen_remote_content_is_kept_and_restored() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let dir = deleted_folder(&sync, &server).await;
+    accept_changes(&server).await;
+    children(
+        &server,
+        json!([{"id": "theirs", "name": "new.txt", "file": {}}]),
+    )
+    .await;
+
+    delete(&sync, &dir.join("a.txt")).await;
+    delete(&sync, &dir).await;
+
+    assert_eq!(mutations(&server).await, ["DELETE /me/drive/items/a"]);
+    assert!(names(&dir).await.is_empty());
+    assert!(sync.db.get_item_by_id("dir").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn touching_a_tracked_folder_does_not_create_it_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    sync.sync_item(&folder("dir", "Dir", "")).await.unwrap();
+    let path = sync.config.sync_dir.join("Dir");
+    let removed = false;
+    sync.handle_local_change(&LocalChange { path, removed })
+        .await;
+    assert!(mutations(&server).await.is_empty());
+}
