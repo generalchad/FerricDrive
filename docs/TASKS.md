@@ -109,6 +109,36 @@ counts before and after repeated directory walks, edits, reconnect and
 restart. Check that the backlog drains, inode counts settle after forget,
 and protected cache contents survive. Investigate sustained growth.
 
+## S. Full local sync
+
+[CONTEXT](CONTEXT.md#full-local-sync) describes the current rules.
+
+### S1. Send local renames and moves as moves
+
+Renaming a tracked file or folder uploads it under the new name and leaves
+the old item on OneDrive. A file moved out of the sync directory, including to
+the desktop trash, also stays there. No bytes are lost, but the old item is
+downloaded again by the next full listing.
+
+Decide first whether moving a file out of the sync directory means deleting it
+from OneDrive. The watcher reports both ends of a rename inside the directory,
+so the move can keep the item ID, sharing links and version history through
+`GraphClient::move_item`, which needs an `If-Match` precondition.
+
+**Done when** renames and moves of files and folders keep their item IDs, an
+unsent edit travels with its file, a name taken on OneDrive loses neither side,
+and an app that saves by renaming does not move the original item.
+
+### S2. Notice files created or deleted while the daemon was stopped
+
+The startup check only covers edits to tracked files. A missing file may be
+deleted or on an unmounted disk, and an untracked one may be new or kept after
+OneDrive deleted it. Persist enough state to tell these apart, such as a marker
+for kept files, before sending either.
+
+**Done when** both cases survive a restart without restoring a remote deletion
+or deleting remote content because of a missing disk.
+
 ## O. Ongoing acceptance
 
 Run `cargo test -p sync-engine reliability_tests` for the M6 synthetic workload.
@@ -119,6 +149,8 @@ Compare the exported copy privately before resuming.
 - Exercise offline, sleep/resume, throttling, and 410 delta resync.
 - Test large drives, many small files, and nested selected folders.
 - Install, upgrade, uninstall, and purge on a clean Linux user account.
+- In full local sync, verify against a real drive that a delete with an outdated
+  ETag and a folder create under an existing name are refused as in the mocks.
 - Verify Dolphin overlays and service menus on supported KDE releases.
 
 These require human/operator confirmation; automated tests are necessary but

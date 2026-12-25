@@ -88,7 +88,9 @@ sign-in flows. Live personal and work or school account checks remain under
 ### M1 - Delta and full local sync
 
 Delta polling, local watcher events, create/update/delete, selected folders,
-exclusions, and non-FUSE downloads are implemented.
+exclusions, and non-FUSE downloads are implemented. Local renames and changes
+made while the daemon is stopped remain under
+[S](TASKS.md#s-full-local-sync).
 
 ### M2 - FUSE Files On-Demand
 
