@@ -81,10 +81,13 @@ pub struct LocalChange {
     /// The path was deleted at some point. Only this makes a missing file a
     /// deletion: a path can also be missing because it was renamed.
     pub removed: bool,
+    /// How often sending it has failed.
+    pub attempts: u32,
 }
 
 struct Pending {
     removed: bool,
+    attempts: u32,
     due: Instant,
 }
 
@@ -112,9 +115,11 @@ impl LocalChanges {
             let due = now + Duration::from_millis(DEBOUNCE_MS);
             let entry = self.pending.entry(path.clone()).or_insert(Pending {
                 removed: false,
+                attempts: 0,
                 due,
             });
             entry.removed |= event.kind.is_remove();
+            entry.attempts = 0;
             entry.due = due;
         }
     }
@@ -124,8 +129,31 @@ impl LocalChanges {
     pub fn queue(&mut self, path: PathBuf, now: Instant) {
         self.pending.entry(path).or_insert(Pending {
             removed: false,
+            attempts: 0,
             due: now,
         });
+    }
+
+    /// Put a change back that could not be sent. A newer event for the path
+    /// keeps its own timing, but a deletion is not forgotten.
+    pub fn defer(&mut self, change: LocalChange, due: Instant) {
+        let entry = self.pending.entry(change.path).or_insert(Pending {
+            removed: false,
+            attempts: change.attempts,
+            due,
+        });
+        entry.removed |= change.removed;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> Vec<(&Path, u32)> {
+        let mut all: Vec<_> = self
+            .pending
+            .iter()
+            .map(|(path, entry)| (path.as_path(), entry.attempts))
+            .collect();
+        all.sort();
+        all
     }
 
     /// Take every settled path: first those to create or update, parents
@@ -138,6 +166,7 @@ impl LocalChanges {
                 ready.push(LocalChange {
                     path: path.clone(),
                     removed: entry.removed,
+                    attempts: entry.attempts,
                 });
             }
             !settled

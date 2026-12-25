@@ -1,5 +1,6 @@
 //! Local filesystem watching and uploads (non-on-demand mode).
 
+use super::local_changes::PASS_RETRY;
 use super::local_content::{current_size_and_mtime, observe, Observed};
 use super::*;
 use crate::db::LocalFile;
@@ -11,6 +12,9 @@ impl SyncEngine {
 
         let mut watcher = LocalWatcher::new(&sync_dir)?;
         let mut changes = LocalChanges::default();
+        // Edits made while nothing was watching. The watch is already up, so
+        // there is no gap between the two.
+        let mut scan_at = Some(Instant::now());
 
         loop {
             // Wait up to 100ms for an event, then check what has settled.
@@ -18,10 +22,13 @@ impl SyncEngine {
                 .await
             {
                 Ok(Some(event)) => {
-                    if self.is_paused().await {
-                        continue;
+                    let now = Instant::now();
+                    if event.need_rescan() {
+                        warn!("Local change notifications were lost — checking tracked files");
+                        scan_at = Some(now);
                     }
-                    changes.feed(&event, Instant::now());
+                    // Also while paused: resuming must find these changes.
+                    changes.feed(&event, now);
                 }
                 Ok(None) => {
                     warn!("Local watcher channel closed (notify backend died?) — exiting loop");
@@ -29,11 +36,20 @@ impl SyncEngine {
                 }
                 Err(_) => {}
             }
-            for change in changes.take_ready(Instant::now()) {
-                for path in self.handle_local_change(&change).await {
-                    changes.queue(path, Instant::now());
-                }
+            if self.is_paused().await {
+                continue;
             }
+            let now = Instant::now();
+            if scan_at.is_some_and(|at| at <= now) {
+                scan_at = match self.queue_unsent_edits(&mut changes, now).await {
+                    Ok(()) => None,
+                    Err(e) => {
+                        warn!("Could not check for unsent edits: {e}");
+                        Some(now + PASS_RETRY)
+                    }
+                };
+            }
+            self.send_local_changes(&mut changes, now).await;
         }
         Ok(())
     }
@@ -181,6 +197,9 @@ impl SyncEngine {
         if known.as_ref() != Some(&current) {
             self.db.record_local_file(&row.id, &current).await?;
         }
+        if matches!(row.sync_state, SyncState::Error(_)) {
+            self.db.set_sync_state(&row.id, &SyncState::Synced).await?;
+        }
         Ok(true)
     }
 
@@ -266,10 +285,16 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"local").unwrap();
         for removed in [false, true] {
-            let path = path.clone();
-            engine
-                .handle_local_change(&LocalChange { path, removed })
-                .await;
+            let change = LocalChange {
+                path: path.clone(),
+                removed,
+                attempts: 0,
+            };
+            let mut changes = LocalChanges::default();
+            let now = Instant::now();
+            changes.defer(change, now);
+            engine.send_local_changes(&mut changes, now).await;
+            assert!(changes.waiting().is_empty());
         }
         assert!(engine.upload_item(&path).await.is_err());
         assert!(server.received_requests().await.unwrap().is_empty());

@@ -40,6 +40,18 @@ pub fn upload_retry_delay(attempts: u32, error: &GraphError) -> chrono::Duration
     backoff.max(server)
 }
 
+/// Why Graph did not take a change, fit for logs and notifications: its own
+/// messages can contain response bodies and session URLs.
+pub(super) fn failure_reason(error: &GraphError) -> String {
+    match error {
+        GraphError::RateLimited { .. } => "OneDrive is limiting requests".into(),
+        GraphError::Api { status, .. } => format!("Upload failed (HTTP {status})"),
+        GraphError::Auth(_) | GraphError::TokenRefresh(_) => "Authentication failed".into(),
+        GraphError::Io(_) => "Local file access failed".into(),
+        _ => "Upload unsuccessful".into(),
+    }
+}
+
 impl PendingUpload {
     /// Adopt the server ID only after committing a successful upload.
     /// Linking first prevents a collision from replacing either cache file.
@@ -166,16 +178,7 @@ impl SyncEngine {
                 Err(e) => {
                     let throttled = e.retry_after();
                     let attempts = entry.attempts.saturating_add(1);
-                    // Graph errors can contain response bodies and session URLs.
-                    let reason = match &e {
-                        GraphError::RateLimited { .. } => "OneDrive is limiting requests".into(),
-                        GraphError::Api { status, .. } => format!("Upload failed (HTTP {status})"),
-                        GraphError::Auth(_) | GraphError::TokenRefresh(_) => {
-                            "Authentication failed".into()
-                        }
-                        GraphError::Io(_) => "Local file access failed".into(),
-                        _ => "Upload unsuccessful".into(),
-                    };
+                    let reason = failure_reason(&e);
                     if attempts >= MAX_ATTEMPTS {
                         self.stop_upload(&entry, attempts, reason).await;
                     } else {

@@ -4,8 +4,38 @@
 //! decided from the disk and the tracked row when the path has settled, and
 //! nothing on OneDrive is removed unless this device knew its latest revision.
 
-use super::local_content::exists;
+use super::local_content::{current_size_and_mtime, exists};
+use super::uploads::{failure_reason, retry_delay, MAX_ATTEMPTS};
 use super::*;
+use std::time::Duration;
+
+/// Wait before trying again when nothing can be sent at all.
+pub(super) const PASS_RETRY: Duration = Duration::from_secs(30);
+
+/// What to do with a change that could not be sent.
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    /// OneDrive has something this device has not seen. Repeating the request
+    /// cannot help; the next delta settles it under the content rules.
+    Unseen,
+    /// Offline, throttled or signed out. That says nothing about this change,
+    /// so it costs no attempt, and the rest of the pass would fail the same.
+    Everything(Duration),
+    This,
+}
+
+fn classify(error: &anyhow::Error) -> Failure {
+    match error.downcast_ref::<GraphError>() {
+        Some(GraphError::Conflict | GraphError::Api { status: 409, .. }) => Failure::Unseen,
+        Some(e @ GraphError::RateLimited { .. }) => {
+            Failure::Everything(e.retry_after().unwrap_or_default().max(PASS_RETRY))
+        }
+        Some(GraphError::Auth(_) | GraphError::TokenRefresh(_)) => Failure::Everything(PASS_RETRY),
+        // Not timeouts: one large file on a slow line must not hold up others.
+        Some(GraphError::Http(e)) if e.is_connect() => Failure::Everything(PASS_RETRY),
+        _ => Failure::This,
+    }
+}
 
 impl SyncEngine {
     /// Whether a path is in the synced part of the sync directory. A folder
@@ -25,31 +55,112 @@ impl SyncEngine {
         !relative.as_os_str().is_empty() && !blocked && self.is_selected(path)
     }
 
-    /// Send one settled local change to OneDrive. Returns further paths to
-    /// look at: the contents of folders OneDrive did not have, since nothing
-    /// is reported for files that arrived together with their folder.
-    pub(super) async fn handle_local_change(&self, change: &LocalChange) -> Vec<PathBuf> {
-        let path = change.path.as_path();
-        if self.is_paused().await || !self.is_sendable(path) {
-            return Vec::new();
-        }
-
-        let mut new_folders = Vec::new();
-        let result = self.send_local_change(change, &mut new_folders).await;
-        if let Err(e) = result {
-            error!("Could not send a local change: {e}");
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            self.report(format!("Could not send {name} to OneDrive: {e}"));
-        }
-
-        let mut further = Vec::new();
-        for folder in new_folders {
-            match std::fs::read_dir(&folder) {
-                Ok(entries) => further.extend(entries.flatten().map(|entry| entry.path())),
-                Err(e) => warn!("Could not list a new folder: {}", e.kind()),
+    /// Queue tracked files that are not the bytes last synced, for edits made
+    /// while nothing was watching.
+    ///
+    /// Size and mtime only pick candidates; the hash decides later. Files that
+    /// are missing or untracked are left alone: without an event there is no
+    /// telling a deletion from an unmounted disk, or a new file from one that
+    /// was kept when OneDrive deleted it.
+    pub(super) async fn queue_unsent_edits(
+        &self,
+        changes: &mut LocalChanges,
+        now: Instant,
+    ) -> anyhow::Result<()> {
+        for file in self.db.tracked_files().await? {
+            if file.recorded.is_none() && !file.has_remote_hash {
+                // Nothing to compare with, so nothing says it was edited.
+                continue;
+            }
+            let current = current_size_and_mtime(&file.path).await;
+            if current.is_some() && current != file.recorded {
+                changes.queue(file.path, now);
             }
         }
-        further
+        Ok(())
+    }
+
+    /// Send every settled local change to OneDrive. What cannot be sent now
+    /// goes back to `changes`.
+    pub(super) async fn send_local_changes(&self, changes: &mut LocalChanges, now: Instant) {
+        let mut batch = changes.take_ready(now).into_iter();
+        while let Some(mut change) = batch.next() {
+            if self.is_paused().await {
+                changes.defer(change, now);
+                break;
+            }
+            let mut new_folders = Vec::new();
+            let result = self.send_local_change(&change, &mut new_folders).await;
+            // Nothing is reported for files that arrived with their folder.
+            for folder in new_folders {
+                match std::fs::read_dir(&folder) {
+                    Ok(entries) => {
+                        for entry in entries.flatten() {
+                            changes.queue(entry.path(), now);
+                        }
+                    }
+                    Err(e) => warn!("Could not list a new folder: {}", e.kind()),
+                }
+            }
+            let Err(error) = result else { continue };
+            match classify(&error) {
+                Failure::Unseen => self.report_failure(&change, &error, true).await,
+                Failure::Everything(delay) => {
+                    debug!("Local changes wait: OneDrive cannot be reached");
+                    changes.defer(change, now + delay);
+                    for rest in batch.by_ref() {
+                        changes.defer(rest, now + delay);
+                    }
+                }
+                Failure::This => {
+                    change.attempts += 1;
+                    let last = change.attempts >= MAX_ATTEMPTS;
+                    self.report_failure(&change, &error, last).await;
+                    if !last {
+                        let delay = retry_delay(change.attempts).to_std().unwrap_or(PASS_RETRY);
+                        changes.defer(change, now + delay);
+                    }
+                }
+            }
+        }
+        for rest in batch {
+            changes.defer(rest, now);
+        }
+    }
+
+    /// Mark the item and tell the user, once when it first fails and once when
+    /// it is given up.
+    async fn report_failure(&self, change: &LocalChange, error: &anyhow::Error, last: bool) {
+        let reason = match error.downcast_ref::<GraphError>() {
+            Some(GraphError::Conflict) => "OneDrive has a newer version".to_string(),
+            Some(GraphError::Api { status: 409, .. }) => "the name is taken on OneDrive".into(),
+            Some(e) => failure_reason(e),
+            None => error.to_string(),
+        };
+        error!(
+            "Could not send a local change (attempt {}): {reason}",
+            change.attempts
+        );
+        if let Ok(Some(row)) = self.db.get_item_by_path(&change.path).await {
+            let state = SyncState::Error(reason.clone());
+            if let Err(e) = self.db.set_sync_state(&row.id, &state).await {
+                warn!("Could not mark a failed item: {e}");
+            }
+        }
+        let name = change.path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy();
+        // Not `UploadFailed`: that points at the recovery store, while here the
+        // user's file is still in its place.
+        let message = if last && change.attempts > 0 {
+            format!("Gave up sending {name} to OneDrive: {reason}")
+        } else if last || change.attempts == 1 {
+            format!("Could not send {name} to OneDrive: {reason}")
+        } else {
+            return;
+        };
+        if let Err(e) = self.event_tx.send(SyncEvent::Error(message)) {
+            warn!("Failed to send Error event: {e}");
+        }
     }
 
     async fn send_local_change(
@@ -58,6 +169,9 @@ impl SyncEngine {
         new_folders: &mut Vec<PathBuf>,
     ) -> anyhow::Result<()> {
         let path = change.path.as_path();
+        if !self.is_sendable(path) {
+            return Ok(());
+        }
         let real_dir = tokio::fs::symlink_metadata(path)
             .await
             .is_ok_and(|m| m.is_dir());
@@ -72,12 +186,6 @@ impl SyncEngine {
             self.send_local_delete(path).await?;
         }
         Ok(())
-    }
-
-    fn report(&self, message: String) {
-        if let Err(e) = self.event_tx.send(SyncEvent::Error(message)) {
-            warn!("Failed to send Error event: {e}");
-        }
     }
 
     /// Delete the OneDrive copy of a path the user deleted here.
@@ -126,10 +234,6 @@ impl SyncEngine {
             // Already gone is what the user asked for.
             Ok(()) | Err(GraphError::NotFound(_)) => self.db.delete_item(&row.id).await,
             Err(e) => {
-                let message = "Could not delete from OneDrive".to_string();
-                self.db
-                    .set_sync_state(&row.id, &SyncState::Error(message))
-                    .await?;
                 if row.is_folder && matches!(e, GraphError::Conflict) {
                     // It holds something this device never had, so the folder
                     // comes back rather than vanishing only here.

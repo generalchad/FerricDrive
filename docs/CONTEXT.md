@@ -246,6 +246,18 @@ precondition, so it cannot replace one of the same name that this device has
 not seen; the next delta settles both under the content rules below. Symlinked
 folders and everything inside an excluded folder are not sent.
 
+Changes that cannot be sent wait in memory. While paused they keep
+accumulating and are sent on resume. Being offline, throttled or signed out
+holds everything without costing attempts; any other failure is retried with
+the upload queue's backoff and given up after eight attempts, with the item in
+error and the local file untouched. A conflict is not retried, since the next
+delta settles it. At startup, and when the kernel drops notifications, tracked
+files whose size or mtime differ from their record are checked and unsent edits
+queued. The first start after an upgrade can therefore read every file once.
+Missing and untracked files are not acted on by that check. Files created,
+deleted or renamed while the daemon was stopped are not sent, nor is a new file
+or a deletion that was still waiting when it stopped.
+
 A local delete is sent with the last known ETag. If OneDrive has a newer
 revision, that revision stays and the next delta downloads it. Folders go after
 their contents, and only once OneDrive lists them as empty: a folder holding

@@ -771,11 +771,9 @@ async fn staging_files_are_never_uploaded() {
     let mut changes = LocalChanges::default();
     changes.feed(&rename, Instant::now());
     let later = Instant::now() + std::time::Duration::from_secs(5);
-    let settled = changes.take_ready(later);
-    assert_eq!(settled.len(), 2);
-    for change in settled {
-        sync.handle_local_change(&change).await;
-    }
+    assert_eq!(changes.waiting().len(), 2);
+    sync.send_local_changes(&mut changes, later).await;
+    assert!(changes.waiting().is_empty());
 
     assert!(server.received_requests().await.unwrap().is_empty());
 }

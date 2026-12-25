@@ -15,6 +15,10 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 - Full local sync uploads files that are edited in place. Such edits could be
   missed entirely before.
 
+- Full local sync keeps local changes that could not be sent at once. Changes
+  made while paused go out on resume, failed ones are retried, and files edited
+  while FerricDrive was not running are uploaded at the next start.
+
 - Full local sync no longer sends files and folders back right after
   downloading them, which could create duplicate folders on OneDrive. Folders
   moved into the sync directory are uploaded with their contents, and a new

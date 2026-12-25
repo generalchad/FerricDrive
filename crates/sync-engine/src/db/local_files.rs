@@ -18,7 +18,40 @@ pub struct LocalFile {
     pub verified: bool,
 }
 
+/// A tracked local file and what is known about its last synced bytes.
+pub struct TrackedFile {
+    pub path: PathBuf,
+    /// Size and mtime recorded with those bytes.
+    pub recorded: Option<(u64, i64)>,
+    /// Graph reported a hash, so the bytes can be compared without a record.
+    pub has_remote_hash: bool,
+}
+
 impl Database {
+    /// Every file full local sync tracks, except queued uploads, which have
+    /// their own worker.
+    pub async fn tracked_files(&self) -> Result<Vec<TrackedFile>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT i.local_path, i.quick_xor_hash IS NOT NULL, f.size, f.mtime_ns
+                 FROM items i LEFT JOIN local_files f ON f.item_id = i.id
+                 WHERE i.is_folder = 0 AND i.is_placeholder = 0
+                   AND NOT EXISTS (SELECT 1 FROM upload_queue WHERE item_id = i.id)",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let size: Option<i64> = row.get(2)?;
+                let mtime: Option<i64> = row.get(3)?;
+                Ok(TrackedFile {
+                    path: PathBuf::from(row.get::<_, String>(0)?),
+                    recorded: size.zip(mtime).map(|(s, m)| (s.max(0) as u64, m)),
+                    has_remote_hash: row.get(1)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     pub(super) fn migrate_v5(conn: &Connection) -> Result<()> {
         // No foreign key: `items` rows are rewritten and moved by several
         // paths, so the trigger is what ties this table's lifetime to its row.

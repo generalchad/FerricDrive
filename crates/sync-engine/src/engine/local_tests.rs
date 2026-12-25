@@ -153,11 +153,26 @@ async fn synced_doc(sync: &SyncEngine, server: &MockServer) -> PathBuf {
     sync.config.sync_dir.join("doc.txt")
 }
 
-async fn delete(sync: &SyncEngine, path: &Path) {
-    let path = path.to_owned();
-    let removed = true;
-    sync.handle_local_change(&LocalChange { path, removed })
-        .await;
+/// Send one settled change and return what is still waiting afterwards.
+async fn send(sync: &SyncEngine, path: &Path, removed: bool) -> LocalChanges {
+    let mut changes = LocalChanges::default();
+    let now = Instant::now();
+    let change = LocalChange {
+        path: path.to_owned(),
+        removed,
+        attempts: 0,
+    };
+    changes.defer(change, now);
+    sync.send_local_changes(&mut changes, now).await;
+    changes
+}
+
+async fn delete(sync: &SyncEngine, path: &Path) -> LocalChanges {
+    send(sync, path, true).await
+}
+
+async fn change(sync: &SyncEngine, path: &Path) -> LocalChanges {
+    send(sync, path, false).await
 }
 
 #[tokio::test]
@@ -365,13 +380,6 @@ async fn a_deleted_folder_with_unseen_remote_content_is_kept_and_restored() {
     assert!(sync.db.get_item_by_id("dir").await.unwrap().is_some());
 }
 
-async fn change(sync: &SyncEngine, path: &Path) -> Vec<PathBuf> {
-    let path = path.to_owned();
-    let removed = false;
-    sync.handle_local_change(&LocalChange { path, removed })
-        .await
-}
-
 #[tokio::test]
 async fn what_arrives_from_onedrive_is_not_sent_back() {
     let watched = Watched::start().await;
@@ -449,7 +457,7 @@ async fn a_file_in_an_unknown_folder_never_lands_in_the_drive_root() {
 
     // The watcher creates the folder first and then looks at all of it.
     let further = change(&sync, &dir.join("a.txt")).await;
-    assert_eq!(further, [dir.join("a.txt")]);
+    assert_eq!(further.waiting(), [(dir.join("a.txt").as_path(), 0)]);
     assert_eq!(
         mutations(&server).await,
         [
@@ -479,7 +487,8 @@ async fn a_new_file_never_replaces_one_onedrive_already_has() {
     let doc = sync.config.sync_dir.join("doc.txt");
     fs::write(&doc, b"mine").unwrap();
 
-    change(&sync, &doc).await;
+    // Repeating it cannot help; the next delta settles both files.
+    assert!(change(&sync, &doc).await.waiting().is_empty());
 
     assert_eq!(fs::read(&doc).unwrap(), b"mine");
     assert!(sync.db.get_item_by_path(&doc).await.unwrap().is_none());
@@ -528,7 +537,7 @@ async fn excluded_folders_and_symlinked_folders_send_nothing() {
     std::os::unix::fs::symlink(&outside, &link).unwrap();
 
     for path in [&excluded, &link, &link.join("private")] {
-        assert!(change(&sync, path).await.is_empty());
+        change(&sync, path).await;
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
@@ -539,8 +548,184 @@ async fn touching_a_tracked_folder_does_not_create_it_again() {
     let server = MockServer::start().await;
     let sync = full_sync_engine(temp.path(), &server.uri());
     sync.sync_item(&folder("dir", "Dir", "")).await.unwrap();
-    assert!(change(&sync, &sync.config.sync_dir.join("Dir"))
-        .await
-        .is_empty());
+    let waiting = change(&sync, &sync.config.sync_dir.join("Dir")).await;
+    assert!(waiting.waiting().is_empty());
     assert!(mutations(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn changes_made_while_paused_are_sent_on_resume() {
+    let watched = Watched::start().await;
+    let gone = watched.path("ready1");
+    watched.sync.pause().await;
+    fs::write(watched.path("doc.txt"), b"edited").unwrap();
+    fs::remove_file(gone).unwrap();
+    // Well past the debounce window: nothing may leave while paused.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(watched.sent().await.is_empty());
+
+    watched.sync.resume().await;
+    received(&watched.server, &format!("PUT {DOC_CONTENT}")).await;
+    received(&watched.server, "DELETE /me/drive/items/ready1").await;
+}
+
+async fn refuse_uploads(server: &MockServer, response: ResponseTemplate) {
+    server.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "root"})))
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+async fn state(sync: &SyncEngine) -> SyncState {
+    let row = sync.db.get_item_by_id("doc").await.unwrap().unwrap();
+    row.sync_state
+}
+
+#[tokio::test]
+async fn a_failed_upload_is_retried_until_it_succeeds() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let doc = synced_doc(&sync, &server).await;
+    refuse_uploads(&server, ResponseTemplate::new(403)).await;
+    fs::write(&doc, b"edited").unwrap();
+
+    let mut changes = change(&sync, &doc).await;
+    assert_eq!(changes.waiting(), [(doc.as_path(), 1)]);
+    assert!(matches!(state(&sync).await, SyncState::Error(_)));
+
+    // Not due yet, then due.
+    let now = Instant::now();
+    sync.send_local_changes(&mut changes, now).await;
+    assert_eq!(mutations(&server).await.len(), 1);
+    server.reset().await;
+    accept_changes(&server).await;
+    sync.send_local_changes(&mut changes, now + Duration::from_secs(3600))
+        .await;
+    assert!(changes.waiting().is_empty());
+    assert_eq!(mutations(&server).await, [format!("PUT {DOC_CONTENT}")]);
+    assert_eq!(state(&sync).await, SyncState::Synced);
+}
+
+#[tokio::test]
+async fn retries_end_with_the_edit_in_place_and_a_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let doc = synced_doc(&sync, &server).await;
+    refuse_uploads(
+        &server,
+        ResponseTemplate::new(403).set_body_string("private"),
+    )
+    .await;
+    fs::write(&doc, b"edited").unwrap();
+    let mut events = sync.subscribe();
+
+    let mut changes = change(&sync, &doc).await;
+    let mut now = Instant::now();
+    for _ in 0..20 {
+        now += Duration::from_secs(3600);
+        sync.send_local_changes(&mut changes, now).await;
+    }
+
+    assert!(changes.waiting().is_empty());
+    let limit = super::uploads::MAX_ATTEMPTS as usize;
+    assert_eq!(mutations(&server).await.len(), limit);
+    let mut messages = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let SyncEvent::Error(message) = event {
+            messages.push(message);
+        }
+    }
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[1].starts_with("Gave up"));
+    assert!(messages.iter().all(|m| !m.contains("private")));
+    assert_eq!(fs::read(&doc).unwrap(), b"edited");
+    assert!(matches!(state(&sync).await, SyncState::Error(_)));
+}
+
+#[tokio::test]
+async fn throttling_holds_the_whole_pass_without_costing_attempts() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let throttled = ResponseTemplate::new(429).insert_header("Retry-After", "600");
+    refuse_uploads(&server, throttled).await;
+    let now = Instant::now();
+    let mut changes = LocalChanges::default();
+    for name in ["a", "b", "c"] {
+        let path = sync.config.sync_dir.join(name);
+        fs::write(&path, name).unwrap();
+        changes.queue(path, now);
+    }
+
+    sync.send_local_changes(&mut changes, now).await;
+    sync.send_local_changes(&mut changes, now + Duration::from_secs(599))
+        .await;
+
+    assert_eq!(mutations(&server).await.len(), 1);
+    let waiting = changes.waiting();
+    assert_eq!(waiting.len(), 3);
+    assert!(waiting.iter().all(|(_, attempts)| *attempts == 0));
+}
+
+#[tokio::test]
+async fn an_edit_made_while_stopped_is_found_but_nothing_else_is_guessed() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let doc = synced_doc(&sync, &server).await;
+    let gone = sync.config.sync_dir.join("gone.txt");
+    serve(&server, "gone", b"gone").await;
+    sync.sync_item(&Remote::file("gone", "gone.txt", "e1", b"gone").item())
+        .await
+        .unwrap();
+    let now = Instant::now();
+    let mut changes = LocalChanges::default();
+    sync.queue_unsent_edits(&mut changes, now).await.unwrap();
+    assert!(changes.waiting().is_empty(), "unchanged files are not read");
+    drop(sync);
+
+    fs::write(&doc, b"edited offline").unwrap();
+    fs::remove_file(gone).unwrap();
+    let restarted = Arc::new(full_sync_engine(temp.path(), &server.uri()));
+    fs::write(restarted.config.sync_dir.join("untracked"), b"kept").unwrap();
+    server.reset().await;
+    accept_changes(&server).await;
+    let task = tokio::spawn(Arc::clone(&restarted).local_watcher_loop());
+
+    received(&server, &format!("PUT {DOC_CONTENT}")).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    task.abort();
+    assert_eq!(mutations(&server).await, [format!("PUT {DOC_CONTENT}")]);
+}
+
+#[tokio::test]
+async fn a_database_without_records_compares_hashes_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let doc = synced_doc(&sync, &server).await;
+    // As left by a version that kept no records.
+    let row = sync.db.get_item_by_id("doc").await.unwrap().unwrap();
+    sync.db
+        .upsert_item_with_local_file(&row, None)
+        .await
+        .unwrap();
+    server.reset().await;
+    let now = Instant::now();
+    let mut changes = LocalChanges::default();
+
+    sync.queue_unsent_edits(&mut changes, now).await.unwrap();
+    assert_eq!(changes.waiting(), [(doc.as_path(), 0)]);
+    sync.send_local_changes(&mut changes, now).await;
+    sync.queue_unsent_edits(&mut changes, now).await.unwrap();
+
+    assert!(changes.waiting().is_empty());
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
