@@ -30,7 +30,9 @@ impl SyncEngine {
                 Err(_) => {}
             }
             for change in changes.take_ready(Instant::now()) {
-                self.handle_local_change(&change).await;
+                for path in self.handle_local_change(&change).await {
+                    changes.queue(path, Instant::now());
+                }
             }
         }
         Ok(())
@@ -53,47 +55,37 @@ impl SyncEngine {
     /// Upload a local path to OneDrive.
     /// Holds a per-item lock (if item exists in DB) to prevent concurrent operations.
     pub async fn upload_item(&self, path: &Path) -> anyhow::Result<()> {
+        self.upload(path, false).await
+    }
+
+    /// Upload a file the watcher noticed, unless OneDrive already has its
+    /// bytes: every download is a local change too.
+    pub(super) async fn upload_if_unsent(&self, path: &Path) -> anyhow::Result<()> {
+        self.upload(path, true).await
+    }
+
+    async fn upload(&self, path: &Path, only_unsent: bool) -> anyhow::Result<()> {
         anyhow::ensure!(self.is_selected(path), "file outside selected folders");
-        // Acquire per-item lock if this file is already tracked.
-        let existing_item = self.db.get_item_by_path(path).await?;
-        let existing_id = existing_item.as_ref().map(|i| i.id.clone());
-        let e_tag = existing_item.as_ref().and_then(|i| i.etag.clone());
-
-        let _guard = if let Some(ref id) = existing_id {
-            let lock = self.item_lock(id);
-            Some(lock.lock_owned().await)
-        } else {
-            None
-        };
-
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow::anyhow!("invalid file name: {path:?}"))?;
-
-        // Determine parent item ID
         let parent_path = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("no parent for {path:?}"))?;
 
-        let parent_id = if let Some(db_item) = self.db.get_item_by_path(parent_path).await? {
-            db_item.id
-        } else {
-            anyhow::ensure!(
-                self.config.sync_folders.is_empty() || parent_path == self.config.sync_dir,
-                "selected parent folder unavailable"
-            );
-            // Fall back to drive root
-            let root = self.graph.get_drive_root().await?;
-            root.id
+        // Lock the item if this file is already tracked, and read its row
+        // again under the lock: a sync may just have stored a new revision.
+        let (existing, _guard) = loop {
+            let Some(found) = self.db.get_item_by_path(path).await? else {
+                break (None, None);
+            };
+            let guard = self.item_lock(&found.id).lock_owned().await;
+            match self.db.get_item_by_path(path).await? {
+                Some(row) if row.id == found.id => break (Some(row), Some(guard)),
+                _ => {}
+            }
         };
-
-        if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
-            path: path.to_path_buf(),
-            state: SyncState::Syncing,
-        }) {
-            warn!("Failed to send ItemStateChanged event: {e}");
-        }
 
         // Only full local sync keeps fingerprints. In on-demand mode `path` is
         // inside our own FUSE mount, where reading it again would be a second
@@ -108,9 +100,35 @@ impl SyncEngine {
             },
             None => None,
         };
+        if let (true, Some(row), Some(local)) = (only_unsent, &existing, &before) {
+            if self.already_sent(row, local).await? {
+                return Ok(());
+            }
+        }
+
+        anyhow::ensure!(
+            existing.as_ref().is_none_or(|row| !row.is_folder),
+            "a folder on OneDrive has this name"
+        );
+        let parent_id = self.parent_id(parent_path).await?;
+
+        if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
+            path: path.to_path_buf(),
+            state: SyncState::Syncing,
+        }) {
+            warn!("Failed to send ItemStateChanged event: {e}");
+        }
+
         let result_item = self
             .graph
-            .upload_file_if_match(&parent_id, name, path, e_tag.as_deref())
+            // Without a known revision this creates the file and is refused if
+            // OneDrive has one of that name: it is content not seen here yet.
+            .upload_edit(
+                &parent_id,
+                name,
+                path,
+                existing.as_ref().and_then(|row| row.etag.as_deref()),
+            )
             .await?;
         let db_item = self.drive_item_to_db(&result_item, path, false);
         if track {
@@ -146,30 +164,85 @@ impl SyncEngine {
         Ok(())
     }
 
-    pub(super) async fn upload_directory(&self, path: &Path) -> anyhow::Result<()> {
-        // OneDrive already has it. Creating it again would make a renamed copy.
-        if self.db.get_item_by_path(path).await?.is_some() {
+    /// Whether OneDrive was already sent these bytes. If so, remember the
+    /// file's current size and mtime with them.
+    async fn already_sent(&self, row: &DbItem, local: &LocalFile) -> anyhow::Result<bool> {
+        let known = self.db.local_file(&row.id).await?;
+        let on_onedrive = row.quick_xor_hash.as_deref() == Some(local.hash.as_str());
+        let verified = match &known {
+            Some(known) if known.hash == local.hash => known.verified || on_onedrive,
+            _ if on_onedrive => true,
+            _ => return Ok(false),
+        };
+        let current = LocalFile {
+            verified,
+            ..local.clone()
+        };
+        if known.as_ref() != Some(&current) {
+            self.db.record_local_file(&row.id, &current).await?;
+        }
+        Ok(true)
+    }
+
+    /// The OneDrive ID of a local folder. Only the sync directory itself may
+    /// be missing from the database; a file in any other unknown folder would
+    /// otherwise end up in the wrong place.
+    async fn parent_id(&self, folder: &Path) -> anyhow::Result<String> {
+        if let Some(row) = self.db.get_item_by_path(folder).await? {
+            anyhow::ensure!(row.is_folder, "parent is not a folder on OneDrive");
+            return Ok(row.id);
+        }
+        anyhow::ensure!(
+            folder == self.config.sync_dir,
+            "parent folder is not on OneDrive"
+        );
+        Ok(self.graph.get_drive_root().await?.id)
+    }
+
+    /// Make sure `folder` and everything above it exists on OneDrive. `created`
+    /// collects the folders that were not tracked before, even if a later one
+    /// fails.
+    pub(super) async fn ensure_folders(
+        &self,
+        folder: &Path,
+        created: &mut Vec<PathBuf>,
+    ) -> anyhow::Result<()> {
+        let mut missing: Vec<&Path> = Vec::new();
+        for dir in folder.ancestors() {
+            if dir == self.config.sync_dir || self.db.get_item_by_path(dir).await?.is_some() {
+                break;
+            }
+            missing.push(dir);
+        }
+        if missing.is_empty() {
             return Ok(());
         }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| anyhow::anyhow!("invalid dir name"))?;
-        let parent_path = path.parent().ok_or_else(|| anyhow::anyhow!("no parent"))?;
-
-        let parent_id = if let Some(db_item) = self.db.get_item_by_path(parent_path).await? {
-            db_item.id
-        } else {
+        // While a folder move is under way its new path has no row yet.
+        let _layout = self.local_layout.lock().await;
+        for dir in missing.into_iter().rev() {
+            if self.db.get_item_by_path(dir).await?.is_some() {
+                continue;
+            }
+            // Never follow a symlink out of the sync directory.
             anyhow::ensure!(
-                self.config.sync_folders.is_empty() || parent_path == self.config.sync_dir,
-                "selected parent folder unavailable"
+                tokio::fs::symlink_metadata(dir).await?.is_dir(),
+                "not a folder"
             );
-            self.graph.get_drive_root().await?.id
-        };
-
-        let folder_item = self.graph.create_folder(&parent_id, name).await?;
-        let db_item = self.drive_item_to_db(&folder_item, path, false);
-        self.db.upsert_item(&db_item).await?;
+            let name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| anyhow::anyhow!("invalid folder name"))?;
+            let parent_id = self.parent_id(dir.parent().unwrap_or(dir)).await?;
+            let item = self.graph.create_folder_if_absent(&parent_id, name).await?;
+            // Tracked under another path: a move this device has yet to follow.
+            if let Some(row) = self.db.get_item_by_id(&item.id).await? {
+                anyhow::ensure!(row.local_path == dir, "folder is being moved");
+            }
+            self.db
+                .upsert_item(&self.drive_item_to_db(&item, dir, false))
+                .await?;
+            created.push(dir.to_path_buf());
+        }
         Ok(())
     }
 }

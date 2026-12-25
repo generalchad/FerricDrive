@@ -871,11 +871,39 @@ impl GraphClient {
     // ── Folder / item operations ───────────────────────────────────────────────
 
     pub async fn create_folder(&self, parent_id: &str, name: &str) -> GraphResult<DriveItem> {
+        self.post_folder(parent_id, name, "rename").await
+    }
+
+    /// Create a folder, or return the one that already has this name. OneDrive
+    /// compares names without case. A file of that name is a conflict.
+    pub async fn create_folder_if_absent(
+        &self,
+        parent_id: &str,
+        name: &str,
+    ) -> GraphResult<DriveItem> {
+        match self.post_folder(parent_id, name, "fail").await {
+            Err(GraphError::Api { status: 409, .. }) => {}
+            result => return result,
+        }
+        let wanted = name.to_lowercase();
+        self.list_children(parent_id)
+            .await?
+            .into_iter()
+            .find(|item| item.is_folder() && item.name.to_lowercase() == wanted)
+            .ok_or(GraphError::Conflict)
+    }
+
+    async fn post_folder(
+        &self,
+        parent_id: &str,
+        name: &str,
+        conflict_behavior: &str,
+    ) -> GraphResult<DriveItem> {
         let url = format!("{}/me/drive/items/{parent_id}/children", self.base_url);
         let body = CreateFolderRequest {
             name: name.to_string(),
             folder: serde_json::json!({}),
-            conflict_behavior: "rename".into(),
+            conflict_behavior: conflict_behavior.into(),
         };
 
         let resp = self
@@ -892,7 +920,7 @@ impl GraphClient {
             })
             .await?;
         let item: DriveItem = resp.json().await?;
-        info!("Created folder '{name}' id={}", item.id);
+        info!("Created folder id={}", item.id);
         Ok(item)
     }
 
@@ -1306,6 +1334,37 @@ mod http_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, GraphError::Conflict));
+    }
+
+    #[tokio::test]
+    async fn an_existing_folder_is_returned_instead_of_a_renamed_copy() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/me/drive/items/root/children"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "@microsoft.graph.conflictBehavior": "fail"
+            })))
+            .respond_with(ResponseTemplate::new(409))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/items/root/children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id": "file", "name": "Taken", "file": {}},
+                    {"id": "folder", "name": "Photos", "folder": {"childCount": 1}},
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri(), dir.path());
+
+        let found = client.create_folder_if_absent("root", "photos").await;
+        assert_eq!(found.unwrap().id, "folder");
+        let taken = client.create_folder_if_absent("root", "taken").await;
+        assert!(matches!(taken, Err(GraphError::Conflict)));
     }
 
     #[tokio::test]

@@ -236,6 +236,16 @@ deleted only if a delete was reported, it is still missing, and the sync
 directory itself is there. Files moved out of the sync directory stay on
 OneDrive.
 
+Every download and remote folder is a local change too, so a file is hashed and
+sent only if OneDrive does not already have those bytes, and a tracked folder is
+never created again. New folders are created before their contents, and their
+contents are read from disk, because nothing reports files that were moved in
+with their folder or written before the watch was in place. A folder that
+already exists on OneDrive is adopted. A new file is created with a
+precondition, so it cannot replace one of the same name that this device has
+not seen; the next delta settles both under the content rules below. Symlinked
+folders and everything inside an excluded folder are not sent.
+
 A local delete is sent with the last known ETag. If OneDrive has a newer
 revision, that revision stays and the next delta downloads it. Folders go after
 their contents, and only once OneDrive lists them as empty: a folder holding

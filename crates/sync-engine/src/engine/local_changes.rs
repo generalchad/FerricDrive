@@ -8,39 +8,70 @@ use super::local_content::exists;
 use super::*;
 
 impl SyncEngine {
-    /// Send one settled local change to OneDrive.
-    pub(super) async fn handle_local_change(&self, change: &LocalChange) {
-        if self.is_paused().await {
-            return;
-        }
-        let path = change.path.as_path();
+    /// Whether a path is in the synced part of the sync directory. A folder
+    /// that is excluded takes its contents with it.
+    fn is_sendable(&self, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(&self.config.sync_dir) else {
+            return false;
+        };
         // A rename event carries both names, so the watcher's own filter lets
         // through a temporary or staging name paired with a real one.
-        let transient = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(crate::watcher::is_transient_name);
-        if transient || self.is_excluded(path) || !self.is_selected(path) {
-            return;
+        let blocked = relative.components().any(|part| {
+            part.as_os_str().to_str().is_none_or(|name| {
+                crate::watcher::is_transient_name(name)
+                    || crate::filters::is_excluded_name(name, &self.config.excluded_patterns)
+            })
+        });
+        !relative.as_os_str().is_empty() && !blocked && self.is_selected(path)
+    }
+
+    /// Send one settled local change to OneDrive. Returns further paths to
+    /// look at: the contents of folders OneDrive did not have, since nothing
+    /// is reported for files that arrived together with their folder.
+    pub(super) async fn handle_local_change(&self, change: &LocalChange) -> Vec<PathBuf> {
+        let path = change.path.as_path();
+        if self.is_paused().await || !self.is_sendable(path) {
+            return Vec::new();
         }
 
-        if path.is_file() {
-            info!("Local change detected: {:?}", path);
-            if let Err(e) = self.upload_item(path).await {
-                error!("Upload failed for {:?}: {e}", path);
-                self.report(format!("Upload failed for {path:?}: {e}"));
-            }
-        } else if path.is_dir() {
-            if let Err(e) = self.upload_directory(path).await {
-                error!("Folder create failed for {:?}: {e}", path);
-            }
-        } else if change.removed {
-            if let Err(e) = self.send_local_delete(path).await {
-                error!("Remote delete failed: {e}");
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                self.report(format!("Could not delete {name} from OneDrive: {e}"));
+        let mut new_folders = Vec::new();
+        let result = self.send_local_change(change, &mut new_folders).await;
+        if let Err(e) = result {
+            error!("Could not send a local change: {e}");
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.report(format!("Could not send {name} to OneDrive: {e}"));
+        }
+
+        let mut further = Vec::new();
+        for folder in new_folders {
+            match std::fs::read_dir(&folder) {
+                Ok(entries) => further.extend(entries.flatten().map(|entry| entry.path())),
+                Err(e) => warn!("Could not list a new folder: {}", e.kind()),
             }
         }
+        further
+    }
+
+    async fn send_local_change(
+        &self,
+        change: &LocalChange,
+        new_folders: &mut Vec<PathBuf>,
+    ) -> anyhow::Result<()> {
+        let path = change.path.as_path();
+        let real_dir = tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|m| m.is_dir());
+        if real_dir {
+            self.ensure_folders(path, new_folders).await?;
+        } else if path.is_file() {
+            if let Some(parent) = path.parent() {
+                self.ensure_folders(parent, new_folders).await?;
+            }
+            self.upload_if_unsent(path).await?;
+        } else if change.removed {
+            self.send_local_delete(path).await?;
+        }
+        Ok(())
     }
 
     fn report(&self, message: String) {

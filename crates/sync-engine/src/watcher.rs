@@ -119,6 +119,15 @@ impl LocalChanges {
         }
     }
 
+    /// Queue a path nothing reported, such as the contents of a folder that
+    /// arrived complete. An event already waiting for it is left alone.
+    pub fn queue(&mut self, path: PathBuf, now: Instant) {
+        self.pending.entry(path).or_insert(Pending {
+            removed: false,
+            due: now,
+        });
+    }
+
     /// Take every settled path: first those to create or update, parents
     /// before their contents, then deletions, contents before their parents.
     pub fn take_ready(&mut self, now: Instant) -> Vec<LocalChange> {

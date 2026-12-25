@@ -58,6 +58,27 @@ impl Database {
         .await
     }
 
+    /// Record what an item's local bytes are, leaving its row alone. Does
+    /// nothing if the row is gone, so no record can outlive it.
+    pub async fn record_local_file(&self, id: &str, file: &LocalFile) -> Result<()> {
+        let (id, file) = (id.to_owned(), file.clone());
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO local_files (item_id, size, mtime_ns, hash, verified)
+                 SELECT id, ?2, ?3, ?4, ?5 FROM items WHERE id = ?1",
+                params![
+                    id,
+                    file.size as i64,
+                    file.mtime_ns,
+                    file.hash,
+                    file.verified
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Record the item and what its local bytes were in one transaction.
     ///
     /// `None` forgets any earlier record: the caller can no longer vouch that

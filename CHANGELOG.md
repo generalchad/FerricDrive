@@ -15,6 +15,12 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 - Full local sync uploads files that are edited in place. Such edits could be
   missed entirely before.
 
+- Full local sync no longer sends files and folders back right after
+  downloading them, which could create duplicate folders on OneDrive. Folders
+  moved into the sync directory are uploaded with their contents, and a new
+  file no longer replaces one of the same name on OneDrive that had not been
+  synced yet.
+
 - Full local sync no longer deletes a file from OneDrive when an app saves it
   by deleting and recreating it. Deleting a file or folder locally now leaves
   anything on OneDrive that is newer or was never synced to this device, and

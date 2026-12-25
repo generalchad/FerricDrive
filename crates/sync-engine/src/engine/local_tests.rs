@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::time::Duration;
 use wiremock::{
-    matchers::{method, path},
+    matchers::{header, method, path, query_param},
     Mock, MockServer, Request, ResponseTemplate,
 };
 
@@ -33,6 +33,15 @@ async fn accept_changes(server: &MockServer) {
             let id = if name == "doc.txt" { "doc" } else { name };
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::to_value(sent(id, name, &request.body)).unwrap())
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(|request: &Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": body["name"], "name": body["name"], "eTag": "f1", "folder": {},
+            }))
         })
         .mount(server)
         .await;
@@ -356,15 +365,182 @@ async fn a_deleted_folder_with_unseen_remote_content_is_kept_and_restored() {
     assert!(sync.db.get_item_by_id("dir").await.unwrap().is_some());
 }
 
+async fn change(sync: &SyncEngine, path: &Path) -> Vec<PathBuf> {
+    let path = path.to_owned();
+    let removed = false;
+    sync.handle_local_change(&LocalChange { path, removed })
+        .await
+}
+
+#[tokio::test]
+async fn what_arrives_from_onedrive_is_not_sent_back() {
+    let watched = Watched::start().await;
+    let sync = &watched.sync;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/a/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"a"))
+        .mount(&watched.server)
+        .await;
+    sync.sync_item(&folder("dir", "Dir", "")).await.unwrap();
+    let mut file = Remote::file("a", "a.txt", "e1", b"a");
+    file.parent = "Dir";
+    sync.sync_item(&file.item()).await.unwrap();
+    watched.settle("done").await;
+
+    // A remote rename moves local files, which is no local change either.
+    sync.handle_delta(vec![folder("dir", "Renamed", "")])
+        .await
+        .unwrap();
+    assert!(watched.path("Renamed/a.txt").exists());
+    watched.settle("done-again").await;
+
+    assert!(
+        watched.sent().await.is_empty(),
+        "{:?}",
+        watched.sent().await
+    );
+}
+
+#[tokio::test]
+async fn a_folder_moved_in_is_uploaded_with_its_contents() {
+    let watched = Watched::start().await;
+    let tree = watched.temp.path().join("Tree");
+    fs::create_dir_all(tree.join("Sub")).unwrap();
+    fs::write(tree.join("Sub/deep.txt"), b"deep").unwrap();
+    fs::write(tree.join("top.txt"), b"top").unwrap();
+    fs::rename(tree, watched.path("Tree")).unwrap();
+
+    received(
+        &watched.server,
+        "PUT /me/drive/items/Sub:/deep.txt:/content",
+    )
+    .await;
+    received(
+        &watched.server,
+        "PUT /me/drive/items/Tree:/top.txt:/content",
+    )
+    .await;
+    watched.settle("done").await;
+    let mut sent = watched.sent().await;
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            "POST /me/drive/items/Tree/children",
+            "POST /me/drive/items/root/children",
+            "PUT /me/drive/items/Sub:/deep.txt:/content",
+            "PUT /me/drive/items/Tree:/top.txt:/content",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_file_in_an_unknown_folder_never_lands_in_the_drive_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    accept_changes(&server).await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let dir = sync.config.sync_dir.join("New");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a.txt"), b"a").unwrap();
+
+    assert!(sync.upload_item(&dir.join("a.txt")).await.is_err());
+    assert!(mutations(&server).await.is_empty());
+
+    // The watcher creates the folder first and then looks at all of it.
+    let further = change(&sync, &dir.join("a.txt")).await;
+    assert_eq!(further, [dir.join("a.txt")]);
+    assert_eq!(
+        mutations(&server).await,
+        [
+            "POST /me/drive/items/root/children",
+            "PUT /me/drive/items/New:/a.txt:/content"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_new_file_never_replaces_one_onedrive_already_has() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "root"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(DOC_CONTENT))
+        .and(header("If-None-Match", "*"))
+        .and(query_param("@microsoft.graph.conflictBehavior", "fail"))
+        .respond_with(ResponseTemplate::new(409))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let doc = sync.config.sync_dir.join("doc.txt");
+    fs::write(&doc, b"mine").unwrap();
+
+    change(&sync, &doc).await;
+
+    assert_eq!(fs::read(&doc).unwrap(), b"mine");
+    assert!(sync.db.get_item_by_path(&doc).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn only_bytes_onedrive_lacks_are_uploaded() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let sync = full_sync_engine(temp.path(), &server.uri());
+    let doc = synced_doc(&sync, &server).await;
+    accept_changes(&server).await;
+
+    // Touched: same bytes, new time. The record follows the file.
+    super::local_content_tests::set_mtime(&doc, 1_500_000_000).await;
+    change(&sync, &doc).await;
+    assert!(mutations(&server).await.is_empty());
+    let record = sync.db.local_file("doc").await.unwrap().unwrap();
+    assert_eq!(record.mtime_ns, 1_500_000_000_000_000_000);
+    assert!(record.verified);
+
+    // Same size and time but other bytes: only the hash can tell.
+    fs::write(&doc, b"new").unwrap();
+    super::local_content_tests::set_mtime(&doc, 1_500_000_000).await;
+    change(&sync, &doc).await;
+    assert_eq!(mutations(&server).await, [format!("PUT {DOC_CONTENT}")]);
+
+    // An explicit request is always sent.
+    sync.upload_item(&doc).await.unwrap();
+    assert_eq!(mutations(&server).await.len(), 2);
+}
+
+#[tokio::test]
+async fn excluded_folders_and_symlinked_folders_send_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let mut sync = full_sync_engine(temp.path(), &server.uri());
+    Arc::make_mut(&mut sync.config).excluded_patterns = vec!["build".into()];
+    let excluded = sync.config.sync_dir.join("build/out.bin");
+    fs::create_dir_all(excluded.parent().unwrap()).unwrap();
+    fs::write(&excluded, b"out").unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("private"), b"private").unwrap();
+    let link = sync.config.sync_dir.join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    for path in [&excluded, &link, &link.join("private")] {
+        assert!(change(&sync, path).await.is_empty());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn touching_a_tracked_folder_does_not_create_it_again() {
     let temp = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
     let sync = full_sync_engine(temp.path(), &server.uri());
     sync.sync_item(&folder("dir", "Dir", "")).await.unwrap();
-    let path = sync.config.sync_dir.join("Dir");
-    let removed = false;
-    sync.handle_local_change(&LocalChange { path, removed })
-        .await;
+    assert!(change(&sync, &sync.config.sync_dir.join("Dir"))
+        .await
+        .is_empty());
     assert!(mutations(&server).await.is_empty());
 }
