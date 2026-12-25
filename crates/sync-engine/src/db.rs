@@ -1,5 +1,6 @@
 mod edits;
 mod local_files;
+mod moves;
 use crate::state::SyncState;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};

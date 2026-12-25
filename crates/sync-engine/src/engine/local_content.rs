@@ -11,6 +11,7 @@
 //! Hashes, not timestamps, decide. Timestamps only serve as a cheap guard
 //! while hashing: if size or mtime move, the hash is not trusted.
 
+use super::local_moves::{FileMove, OldCopy};
 use super::*;
 use crate::db::LocalFile;
 use crate::quickxor::QuickXorHash;
@@ -147,7 +148,7 @@ fn conflict_name(path: &Path, timestamp: &str, attempt: u32) -> String {
 }
 
 /// Move `from` to `to`, failing with `AlreadyExists` rather than replacing it.
-fn rename_noreplace_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn rename_noreplace_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
     let to_c_string = |path: &Path| {
         CString::new(path.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
@@ -181,7 +182,7 @@ fn rename_noreplace_blocking(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-async fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) async fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     let (from, to) = (from.to_owned(), to.to_owned());
     tokio::task::spawn_blocking(move || rename_noreplace_blocking(&from, &to))
         .await
@@ -217,7 +218,7 @@ fn remote_content_unchanged(row: &DbItem, incoming: &DriveItem) -> bool {
     }
 }
 
-async fn exists(path: &Path) -> bool {
+pub(super) async fn exists(path: &Path) -> bool {
     // Anything but a clean "not found" counts as present.
     !matches!(
         tokio::fs::symlink_metadata(path).await,
@@ -230,7 +231,7 @@ impl SyncEngine {
     /// fingerprint when Graph is known to hold those bytes, else the hash
     /// Graph reported. An unverified record (sent, but Graph reported other
     /// content) says nothing about what is recoverable.
-    async fn base_hash(&self, row: &DbItem) -> anyhow::Result<Option<String>> {
+    pub(super) async fn base_hash(&self, row: &DbItem) -> anyhow::Result<Option<String>> {
         Ok(match self.db.local_file(&row.id).await? {
             Some(known) if known.verified => Some(known.hash),
             _ => row.quick_xor_hash.clone(),
@@ -247,11 +248,29 @@ impl SyncEngine {
         let lock = self.item_lock(&item.id);
         let _guard = lock.lock().await;
 
-        let row = self
+        let mut row = self
             .db
             .get_item_by_id(&item.id)
             .await?
             .filter(|row| !row.is_placeholder && !row.is_folder);
+        // OneDrive moved or renamed the file: carry the local copy along
+        // before the content rules look at the new path.
+        let mut old_copy = None;
+        if let Some(tracked) = &row {
+            if tracked.local_path != local_path && self.is_selected(&tracked.local_path) {
+                match self.follow_file_move(tracked, item, local_path).await? {
+                    FileMove::Moved => {
+                        row = self
+                            .db
+                            .get_item_by_id(&item.id)
+                            .await?
+                            .filter(|row| !row.is_placeholder && !row.is_folder);
+                    }
+                    FileMove::OldCopyRemains(old) => old_copy = Some(old),
+                    FileMove::Nothing => {}
+                }
+            }
+        }
         let incoming = item.quick_xor_hash();
         let local_exists = exists(local_path).await;
         let db_item = self.drive_item_to_db(item, local_path, false);
@@ -275,6 +294,7 @@ impl SyncEngine {
             if let Observed::File(mut local) = observe(local_path).await {
                 if local.hash == incoming {
                     local.verified = true;
+                    self.retire_old_copy(old_copy.as_ref()).await;
                     self.db
                         .upsert_item_with_local_file(&db_item, Some(&local))
                         .await?;
@@ -304,10 +324,11 @@ impl SyncEngine {
             }
         }
         accepted.extend(incoming.map(str::to_owned));
-        self.download_and_place(item, local_path, &accepted).await
+        self.download_and_place(item, local_path, &accepted, old_copy.as_ref())
+            .await
     }
 
-    fn announce(&self, path: &Path, state: SyncState) {
+    pub(super) fn announce(&self, path: &Path, state: SyncState) {
         if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
             path: path.to_path_buf(),
             state,
@@ -333,6 +354,7 @@ impl SyncEngine {
         item: &DriveItem,
         local_path: &Path,
         accepted: &[String],
+        old_copy: Option<&OldCopy>,
     ) -> anyhow::Result<()> {
         Self::check_disk_space(local_path)?;
 
@@ -390,6 +412,9 @@ impl SyncEngine {
         // The fingerprint comes from the staging file, read before the rename
         // moved it. A later edit therefore can never be recorded as clean.
         let db_item = self.drive_item_to_db(item, local_path, false);
+        // Before the row moves: a crash in between replays into the plain
+        // "old path absent" case instead of losing track of the old copy.
+        self.retire_old_copy(old_copy).await;
         self.db
             .upsert_item_with_local_file(&db_item, Some(&staged))
             .await?;

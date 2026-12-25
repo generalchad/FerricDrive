@@ -12,6 +12,10 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   sign-in. First-run setup explains device-code sign-in and how to choose
   a tenant for personal and work or school accounts.
 
+- Full local sync follows renames and moves made on OneDrive: the local file
+  or folder moves with them instead of leaving the old copy behind. Anything
+  already at the new name is kept, and edited files stay untouched.
+
 - `chmod` on a file that is still uploading no longer gets lost when the
   upload finishes at the same moment.
 

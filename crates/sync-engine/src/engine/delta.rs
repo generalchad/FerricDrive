@@ -28,6 +28,7 @@ impl SyncEngine {
 
     pub(super) async fn run_delta_sync(&self) -> anyhow::Result<()> {
         self.delta_polls.fetch_add(1, Ordering::Relaxed);
+        self.relist.store(false, Ordering::Relaxed);
         info!("Delta sync: fetching drive root");
         let root = self.graph.get_drive_root().await?;
         let folder_id = root.id.clone();
@@ -86,7 +87,14 @@ impl SyncEngine {
             self.reconcile_deleted_items(&seen_ids).await?;
         }
 
-        if let Some(link) = response.delta_link {
+        // A pass that could not apply a folder move cleanly asks for a full
+        // listing instead of trusting its own cursor. A full pass never asks
+        // again, so this cannot loop.
+        let relist = self.relist.swap(false, Ordering::Relaxed);
+        if relist && !was_full_sync {
+            info!("Delta sync: folder layout needs a full listing — dropping the cursor");
+            self.db.clear_delta_link(&folder_id).await?;
+        } else if let Some(link) = response.delta_link {
             self.db.set_delta_link(&folder_id, &link).await?;
         }
 
@@ -129,6 +137,12 @@ impl SyncEngine {
         };
 
         let protected = self.db.queued_upload_ids().await?;
+        if !self.config.on_demand {
+            // Graph reports a renamed folder, never its children. Move the
+            // folders that changed first, so a new folder that takes an old
+            // name cannot evict the row of the one that just left it.
+            self.follow_folder_moves_first(&changes, &protected).await?;
+        }
         let mut outside = std::collections::HashSet::new();
         for item in changes {
             seen_ids.insert(item.id.clone());
@@ -212,6 +226,21 @@ impl SyncEngine {
         }
 
         self.db.upsert_items_batch(db_batch).await?;
+        // Only now: a later entry in this delta can move an item back in. What
+        // moved out follows the remote-delete rule, so clean local copies do
+        // not linger as untracked files that would be uploaded again.
+        if !self.config.on_demand {
+            for id in &outside {
+                if protected.contains(id) {
+                    continue;
+                }
+                if let Some(row) = self.db.get_item_by_id(id).await? {
+                    if self.is_selected(&row.local_path) {
+                        self.remove_local(&row).await?;
+                    }
+                }
+            }
+        }
         self.db.forget_unselected(outside).await?;
         Ok(seen_ids)
     }
@@ -240,11 +269,17 @@ impl SyncEngine {
             // In on_demand mode the FUSE fs is mounted at sync_dir — don't write
             // through it. Just record the folder in the DB; FUSE will serve it.
             if !self.config.on_demand {
+                self.follow_folder_move(item, &local_path).await?;
+                self.note_folder_eviction(&item.id, &local_path).await?;
+            }
+            let db_item = self.drive_item_to_db(item, &local_path, false);
+            // The row comes first: the local watcher must never see the
+            // directory without it, or it would send the folder back.
+            self.db.upsert_item(&db_item).await?;
+            if !self.config.on_demand {
                 info!("Creating directory: {:?}", local_path);
                 tokio::fs::create_dir_all(&local_path).await?;
             }
-            let db_item = self.drive_item_to_db(item, &local_path, false);
-            self.db.upsert_item(&db_item).await?;
             if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
                 path: local_path,
                 state: SyncState::Synced,

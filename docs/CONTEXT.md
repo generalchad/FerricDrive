@@ -273,6 +273,25 @@ or symlinked content keeps its folder. Rows below it are dropped together,
 except items with a queued upload. Kept files are not uploaded by the delete;
 the watcher handles them when they next change.
 
+Renames and moves on OneDrive are followed here, so no clean copy is left at
+the old path (it would otherwise be seen as a new file). The filesystem moves
+first, the database second, and every step is a no-replace rename, so a replay
+of the same delta finishes whatever a crash interrupted.
+
+- A file moves to its new path, creating parent folders, and the content rules
+  then run there. An unsent edit travels with the file and stays pending.
+- If the new path is taken, the content rules run there first (an unrelated
+  file there becomes a conflict copy). Then the old copy is removed only if its
+  hash is the last synced one; otherwise it stays untracked and reports
+  local-only.
+- A folder is renamed together with the paths of everything below it in one
+  transaction. Graph reports only the folder, not its children. If both
+  folders exist, entries move one at a time without replacing anything; what
+  cannot move stays under the old folder and its row is dropped.
+- An item moved out of the selected folders follows the remote-delete rule
+  for its old local path, after the whole delta, since a later entry can move
+  it back.
+
 A parent directory replaced by a symlink is not detected.
 
 ## 7. Selective sync and exclusions
@@ -281,7 +300,8 @@ A parent directory replaced by a symlink is not detected.
 are not recorded in the mount/database by the delta path and are left untouched
 in OneDrive. Selection is applied before workers start and checked again on
 mount operations and explicit uploads. Moving an item outside the selection
-on OneDrive removes its stale listing while preserving queued edits. A blocked
+on OneDrive removes its stale listing while preserving queued edits. Full local
+sync also removes the unmodified local copy and keeps the rest. A blocked
 mount operation returns permission denied before any Graph mutation.
 
 `excluded_patterns` filters local and remote names. Matching is

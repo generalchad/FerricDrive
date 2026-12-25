@@ -18,7 +18,7 @@ use std::{
     path::Path,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Instant,
@@ -32,6 +32,9 @@ mod local;
 mod local_content;
 #[cfg(test)]
 mod local_content_tests;
+mod local_moves;
+#[cfg(test)]
+mod local_moves_tests;
 mod pin;
 mod recovery;
 #[cfg(test)]
@@ -48,6 +51,11 @@ pub struct SyncEngine {
     event_tx: broadcast::Sender<SyncEvent>,
     paused: Arc<RwLock<bool>>,
     delta_polls: AtomicU64,
+    /// Set when a pass moved local folders in a way a delta cannot describe
+    /// (names swapped, a destination owned by another tracked folder). The
+    /// pass then drops its cursor so the next poll lists everything with its
+    /// real path and the file rules put the layout right.
+    relist: AtomicBool,
     /// Cache directory for on-demand file storage (outside the FUSE mountpoint).
     cache_dir: Option<std::path::PathBuf>,
     /// Per-item locks to prevent concurrent downloads/uploads of the same file.
@@ -71,6 +79,7 @@ impl SyncEngine {
             auth,
             event_tx,
             delta_polls: AtomicU64::new(0),
+            relist: AtomicBool::new(false),
             paused: Arc::new(RwLock::new(false)),
             cache_dir,
             item_locks: Arc::new(DashMap::new()),

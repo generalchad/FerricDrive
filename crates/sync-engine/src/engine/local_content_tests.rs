@@ -15,24 +15,24 @@ use wiremock::{
 const OLD: &str = "2020-01-01T00:00:00Z";
 const NEWER: &str = "2099-01-01T00:00:00Z";
 
-fn full_sync_engine(dir: &Path, uri: &str) -> SyncEngine {
+pub(super) fn full_sync_engine(dir: &Path, uri: &str) -> SyncEngine {
     let mut engine = engine(dir, uri);
     Arc::make_mut(&mut engine.config).on_demand = false;
     engine
 }
 
-struct Remote<'a> {
-    id: &'a str,
-    name: &'a str,
-    parent: &'a str,
-    etag: &'a str,
-    ctag: Option<&'a str>,
-    content: Option<&'a [u8]>,
-    modified: &'a str,
+pub(super) struct Remote<'a> {
+    pub(super) id: &'a str,
+    pub(super) name: &'a str,
+    pub(super) parent: &'a str,
+    pub(super) etag: &'a str,
+    pub(super) ctag: Option<&'a str>,
+    pub(super) content: Option<&'a [u8]>,
+    pub(super) modified: &'a str,
 }
 
 impl<'a> Remote<'a> {
-    fn file(id: &'a str, name: &'a str, etag: &'a str, content: &'a [u8]) -> Self {
+    pub(super) fn file(id: &'a str, name: &'a str, etag: &'a str, content: &'a [u8]) -> Self {
         Remote {
             id,
             name,
@@ -44,7 +44,7 @@ impl<'a> Remote<'a> {
         }
     }
 
-    fn item(&self) -> DriveItem {
+    pub(super) fn item(&self) -> DriveItem {
         let parent_path = if self.parent.is_empty() {
             "/drive/root:".to_string()
         } else {
@@ -65,7 +65,7 @@ impl<'a> Remote<'a> {
     }
 }
 
-fn folder(id: &str, name: &str, parent: &str) -> DriveItem {
+pub(super) fn folder(id: &str, name: &str, parent: &str) -> DriveItem {
     let parent_path = if parent.is_empty() {
         "/drive/root:".to_string()
     } else {
@@ -78,13 +78,13 @@ fn folder(id: &str, name: &str, parent: &str) -> DriveItem {
     .unwrap()
 }
 
-fn deleted(id: &str) -> DriveItem {
+pub(super) fn deleted(id: &str) -> DriveItem {
     serde_json::from_value(json!({"id": id, "deleted": {}})).unwrap()
 }
 
 /// Replace whatever the mock drive served before, so a test can move a file
 /// from one remote version to the next.
-async fn serve(server: &MockServer, id: &str, body: &[u8]) {
+pub(super) async fn serve(server: &MockServer, id: &str, body: &[u8]) {
     server.reset().await;
     Mock::given(method("GET"))
         .and(path(format!("/me/drive/items/{id}/content")))
@@ -93,7 +93,7 @@ async fn serve(server: &MockServer, id: &str, body: &[u8]) {
         .await;
 }
 
-async fn content_requests(server: &MockServer) -> usize {
+pub(super) async fn content_requests(server: &MockServer) -> usize {
     server
         .received_requests()
         .await
@@ -103,7 +103,7 @@ async fn content_requests(server: &MockServer) -> usize {
         .count()
 }
 
-async fn names(dir: &Path) -> Vec<String> {
+pub(super) async fn names(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut entries = tokio::fs::read_dir(dir).await.unwrap();
     while let Some(entry) = entries.next_entry().await.unwrap() {
@@ -113,7 +113,7 @@ async fn names(dir: &Path) -> Vec<String> {
     found
 }
 
-async fn conflict_copies(dir: &Path) -> Vec<(String, Vec<u8>)> {
+pub(super) async fn conflict_copies(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut copies = Vec::new();
     for name in names(dir).await {
         if name.contains("_conflict_") {
@@ -124,7 +124,7 @@ async fn conflict_copies(dir: &Path) -> Vec<(String, Vec<u8>)> {
     copies
 }
 
-async fn set_mtime(path: &Path, secs_since_epoch: u64) {
+pub(super) async fn set_mtime(path: &Path, secs_since_epoch: u64) {
     let file = tokio::fs::OpenOptions::new()
         .write(true)
         .open(path)
@@ -386,7 +386,7 @@ async fn synced_pair(sync: &SyncEngine, server: &MockServer) -> (PathBuf, PathBu
     )
 }
 
-fn local_only_paths(events: &mut broadcast::Receiver<SyncEvent>) -> Vec<PathBuf> {
+pub(super) fn local_only_paths(events: &mut broadcast::Receiver<SyncEvent>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let SyncEvent::ItemStateChanged {
