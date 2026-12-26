@@ -65,6 +65,27 @@ user-visible changes, and `ROADMAP.md` and `TASKS.md` when status or plans
 change. If a behavior cannot be automated, explain why and give reproducible
 manual steps with expected results.
 
+### Keep SonarQube running
+
+SonarQube is how the project keeps up with code health, so work in a way that
+lets it run on every change. SonarQube Cloud analyzes pull requests and `main`.
+A pushed branch without a pull request is never analyzed, and local commits are
+not either.
+
+1. Open a pull request into `main` as soon as a branch has something to analyze,
+   and push each finished commit to it.
+2. Wait for the analysis of the latest commit, then read the gate and every
+   issue, not only the ones that fail the gate:
+
+   ```bash
+   sonar quality-gate status --project generalchad_OpenDrive --pull-request "$PR_NUMBER" --all
+   sonar list issues --project generalchad_OpenDrive --pull-request "$PR_NUMBER"
+   ```
+
+3. Fix what the change introduced. If a finding is wrong or not worth fixing,
+   say why in the pull request. Do not silence rules or exclude files to pass.
+4. Leave older findings in untouched code for a change of their own.
+
 ### Before merge and release
 
 Require successful CI for the candidate revision, including workspace version
