@@ -62,6 +62,23 @@ fn classify(error: &anyhow::Error) -> Failure {
     }
 }
 
+/// How long a change has to wait for others that decide what it means.
+/// `listed` says whether this pass found folders that are new.
+fn must_wait(change: &LocalChange, changes: &LocalChanges, listed: bool) -> Option<Duration> {
+    if changes.waits_for_folder(&change.path) {
+        return Some(Duration::ZERO);
+    }
+    if !change.moved_out {
+        return None;
+    }
+    // What was moved out may turn up in a folder that is new.
+    if listed {
+        return Some(Duration::ZERO);
+    }
+    let origin = change.moved_from.as_ref().unwrap_or(&change.path);
+    changes.is_moving(origin).then_some(PASS_RETRY)
+}
+
 /// Queue what is in a folder: nothing is reported for files that arrived with
 /// it.
 async fn queue_contents(
@@ -133,69 +150,86 @@ impl SyncEngine {
                 changes.defer(change, now);
                 break;
             }
-            if changes.waits_for_folder(&change.path) {
-                changes.defer(change, now);
+            if let Some(delay) = must_wait(&change, changes, listed) {
+                changes.defer(change, now + delay);
                 continue;
             }
-            if change.moved_out {
-                // What was moved out may turn up in a folder that is new.
-                if listed {
-                    changes.defer(change, now);
-                    continue;
-                }
-                if changes.is_moving(change.moved_from.as_ref().unwrap_or(&change.path)) {
-                    changes.defer(change, now + PASS_RETRY);
-                    continue;
-                }
-            } else {
+            if !change.moved_out {
                 self.find_origin(&mut change, changes, &mut batch).await;
             }
             let mut follow_up = FollowUp::default();
             let result = self.send_local_change(&change, &mut follow_up).await;
-            if let Some((from, to)) = follow_up.moved {
-                changes.folder_moved(&from, &to);
-                for later in &mut batch {
-                    rebase_origin(&mut later.moved_from, &from, &to);
-                }
-                // The watch on the folder was replaced along with its name.
-                if let Err(e) = self.queue_unsent_edits(changes, Some(&to), now).await {
-                    warn!("Could not check a renamed folder for unsent edits: {e}");
-                }
-            }
-            for gone in follow_up.gone {
-                if !changes.is_moving(&gone.path) || gone.path == change.path {
-                    changes.defer(gone, now);
-                }
-            }
             listed |= !follow_up.list.is_empty();
-            for folder in follow_up.list {
-                if let Err(e) = queue_contents(&folder, changes, now).await {
-                    warn!("Could not list a new folder: {}", e.kind());
-                }
-            }
-            let Err(error) = result else { continue };
-            match classify(&error) {
-                Failure::Unseen => self.report_failure(&change, &error, true).await,
-                Failure::Everything(delay) => {
-                    debug!("Local changes wait: OneDrive cannot be reached");
-                    changes.defer(change, now + delay);
-                    for rest in batch.drain(..) {
-                        changes.defer(rest, now + delay);
-                    }
-                }
-                Failure::This => {
-                    change.attempts += 1;
-                    let last = change.attempts >= MAX_ATTEMPTS;
-                    self.report_failure(&change, &error, last).await;
-                    if !last {
-                        let delay = retry_delay(change.attempts).to_std().unwrap_or(PASS_RETRY);
-                        changes.defer(change, now + delay);
-                    }
-                }
+            self.queue_follow_up(follow_up, &change, changes, &mut batch, now)
+                .await;
+            if let Err(error) = result {
+                self.keep_unsent(change, &error, changes, &mut batch, now)
+                    .await;
             }
         }
         for rest in batch {
             changes.defer(rest, now);
+        }
+    }
+
+    /// Queue what sending `change` has left to look at.
+    async fn queue_follow_up(
+        &self,
+        follow_up: FollowUp,
+        change: &LocalChange,
+        changes: &mut LocalChanges,
+        batch: &mut VecDeque<LocalChange>,
+        now: Instant,
+    ) {
+        if let Some((from, to)) = follow_up.moved {
+            changes.folder_moved(&from, &to);
+            for later in batch {
+                rebase_origin(&mut later.moved_from, &from, &to);
+            }
+            // The watch on the folder was replaced along with its name.
+            if let Err(e) = self.queue_unsent_edits(changes, Some(&to), now).await {
+                warn!("Could not check a renamed folder for unsent edits: {e}");
+            }
+        }
+        for gone in follow_up.gone {
+            if gone.path == change.path || !changes.is_moving(&gone.path) {
+                changes.defer(gone, now);
+            }
+        }
+        for folder in follow_up.list {
+            if let Err(e) = queue_contents(&folder, changes, now).await {
+                warn!("Could not list a new folder: {}", e.kind());
+            }
+        }
+    }
+
+    /// Decide whether a change that failed is tried again, and when.
+    async fn keep_unsent(
+        &self,
+        mut change: LocalChange,
+        error: &anyhow::Error,
+        changes: &mut LocalChanges,
+        batch: &mut VecDeque<LocalChange>,
+        now: Instant,
+    ) {
+        match classify(error) {
+            Failure::Unseen => self.report_failure(&change, error, true).await,
+            Failure::Everything(delay) => {
+                debug!("Local changes wait: OneDrive cannot be reached");
+                changes.defer(change, now + delay);
+                for rest in batch.drain(..) {
+                    changes.defer(rest, now + delay);
+                }
+            }
+            Failure::This => {
+                change.attempts += 1;
+                let last = change.attempts >= MAX_ATTEMPTS;
+                self.report_failure(&change, error, last).await;
+                if !last {
+                    let delay = retry_delay(change.attempts).to_std().unwrap_or(PASS_RETRY);
+                    changes.defer(change, now + delay);
+                }
+            }
         }
     }
 
