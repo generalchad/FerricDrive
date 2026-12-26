@@ -126,7 +126,7 @@ impl Watched {
             let wanted = format!("PUT /me/drive/items/root:/{name}:/content");
             // Written again if missed: the watch may not be up yet.
             while !mutations(&self.server).await.contains(&wanted) {
-                fs::write(self.path(&name), b"marker").unwrap();
+                tokio::fs::write(self.path(&name), b"marker").await.unwrap();
                 for _ in 0..40 {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     if mutations(&self.server).await.contains(&wanted) {
@@ -324,7 +324,7 @@ async fn deleted_folder(sync: &SyncEngine, server: &MockServer) -> PathBuf {
     file.parent = "Dir";
     sync.sync_item(&file.item()).await.unwrap();
     let dir = sync.config.sync_dir.join("Dir");
-    fs::remove_dir_all(&dir).unwrap();
+    tokio::fs::remove_dir_all(&dir).await.unwrap();
     server.reset().await;
     dir
 }

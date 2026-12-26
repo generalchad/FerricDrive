@@ -519,7 +519,8 @@ async fn glob_characters_in_folder_names_do_not_reach_siblings_when_moving() {
 }
 
 fn selecting(sync: &mut SyncEngine, folders: &[&str]) {
-    Arc::make_mut(&mut sync.config).sync_folders = folders.iter().map(|f| f.to_string()).collect();
+    Arc::make_mut(&mut sync.config).sync_folders =
+        folders.iter().map(ToString::to_string).collect();
 }
 
 #[tokio::test]

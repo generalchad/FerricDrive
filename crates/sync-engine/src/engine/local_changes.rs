@@ -49,6 +49,20 @@ fn classify(error: &anyhow::Error) -> Failure {
     }
 }
 
+/// Queue what is in a folder: nothing is reported for files that arrived with
+/// it.
+async fn queue_contents(
+    folder: &Path,
+    changes: &mut LocalChanges,
+    now: Instant,
+) -> std::io::Result<()> {
+    let mut entries = tokio::fs::read_dir(folder).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        changes.queue(entry.path(), now);
+    }
+    Ok(())
+}
+
 impl SyncEngine {
     /// Whether a path is in the synced part of the sync directory. A folder
     /// that is excluded takes its contents with it.
@@ -121,15 +135,9 @@ impl SyncEngine {
                     warn!("Could not check a renamed folder for unsent edits: {e}");
                 }
             }
-            // Nothing is reported for files that arrived with their folder.
             for folder in follow_up.list {
-                match std::fs::read_dir(&folder) {
-                    Ok(entries) => {
-                        for entry in entries.flatten() {
-                            changes.queue(entry.path(), now);
-                        }
-                    }
-                    Err(e) => warn!("Could not list a new folder: {}", e.kind()),
+                if let Err(e) = queue_contents(&folder, changes, now).await {
+                    warn!("Could not list a new folder: {}", e.kind());
                 }
             }
             let Err(error) = result else { continue };
@@ -220,7 +228,7 @@ impl SyncEngine {
                     return Ok(());
                 }
                 // Its contents are sent as new, below folders that may exist.
-                Rename::Refused if real_dir => follow_up.list.extend(folders_from(path)),
+                Rename::Refused if real_dir => follow_up.list.extend(folders_from(path).await),
                 // An unsent edit travels with its file.
                 _ => {}
             }

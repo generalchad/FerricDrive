@@ -25,8 +25,15 @@ struct Moved {
 }
 
 /// `dir` and every folder below it, without following symlinks.
-pub(super) fn folders_from(dir: &Path) -> Vec<PathBuf> {
-    let mut found = vec![dir.to_owned()];
+pub(super) async fn folders_from(dir: &Path) -> Vec<PathBuf> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || folders_from_blocking(dir))
+        .await
+        .unwrap_or_default()
+}
+
+fn folders_from_blocking(dir: PathBuf) -> Vec<PathBuf> {
+    let mut found = vec![dir];
     let mut next = 0;
     while let Some(dir) = found.get(next) {
         next += 1;

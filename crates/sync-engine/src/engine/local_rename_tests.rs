@@ -64,7 +64,7 @@ async fn fresh_drive(server: &MockServer) {
 
 /// Rename on disk and send it, returning what is still waiting.
 async fn rename(sync: &SyncEngine, from: &Path, to: &Path) -> LocalChanges {
-    fs::rename(from, to).unwrap();
+    tokio::fs::rename(from, to).await.unwrap();
     send_rename(sync, from, to).await
 }
 
