@@ -75,7 +75,7 @@ pub fn is_transient_name(name: &str) -> bool {
 }
 
 /// A path that settled after one or more filesystem events.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalChange {
     pub path: PathBuf,
     /// The path was deleted at some point. Only this makes a missing file a
@@ -84,15 +84,39 @@ pub struct LocalChange {
     /// Where what is here now was before it was renamed, as the path the
     /// database still has for it.
     pub moved_from: Option<PathBuf>,
+    /// The path was renamed to somewhere outside the watched directory, or at
+    /// least nothing said where to.
+    pub moved_out: bool,
     /// How often sending it has failed.
     pub attempts: u32,
+}
+
+impl LocalChange {
+    /// Whether nothing is expected at the path any more.
+    pub fn is_gone(&self) -> bool {
+        // Something that was renamed here replaces whatever was removed.
+        self.moved_out || (self.removed && self.moved_from.is_none())
+    }
 }
 
 struct Pending {
     removed: bool,
     moved_from: Option<PathBuf>,
+    moved_out: bool,
     attempts: u32,
     due: Instant,
+}
+
+impl Pending {
+    fn new(due: Instant) -> Self {
+        Self {
+            removed: false,
+            moved_from: None,
+            moved_out: false,
+            attempts: 0,
+            due,
+        }
+    }
 }
 
 /// Paths waiting for their burst of events to settle.
@@ -120,18 +144,19 @@ impl LocalChanges {
         }
         for path in &event.paths {
             let due = now + Duration::from_millis(DEBOUNCE_MS);
-            let entry = self.pending.entry(path.clone()).or_insert(Pending {
-                removed: false,
-                moved_from: None,
-                attempts: 0,
-                due,
-            });
+            let entry = self
+                .pending
+                .entry(path.clone())
+                .or_insert(Pending::new(due));
             entry.removed |= event.kind.is_remove();
             entry.attempts = 0;
             entry.due = due;
             if event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::From)) {
                 // What was here lives on elsewhere, whatever happened before.
+                // If that is in the watched directory, the event naming both
+                // ends follows directly.
                 entry.removed = false;
+                entry.moved_out = true;
             }
         }
         if event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::Both)) {
@@ -145,6 +170,7 @@ impl LocalChanges {
         let origin = self.origin(from);
         if let Some(entry) = self.pending.get_mut(from) {
             entry.moved_from = None;
+            entry.moved_out = false;
         }
         // Changes waiting inside a renamed folder are now found under its new
         // name.
@@ -163,6 +189,7 @@ impl LocalChanges {
         }
         if let Some(entry) = self.pending.get_mut(to) {
             entry.moved_from = (origin != to).then_some(origin);
+            entry.moved_out = false;
         }
     }
 
@@ -194,27 +221,53 @@ impl LocalChanges {
         })
     }
 
+    /// The paths the database has for what was moved out.
+    pub fn moved_out(&self) -> impl Iterator<Item = &Path> {
+        self.pending
+            .iter()
+            .filter(|(_, entry)| entry.moved_out)
+            .flat_map(|(path, entry)| [Some(path.as_path()), entry.moved_from.as_deref()])
+            .flatten()
+    }
+
+    /// What was moved out of `path` has turned up elsewhere.
+    pub fn found(&mut self, path: &Path) {
+        if let Some(entry) = self.pending.get_mut(path) {
+            entry.moved_out = false;
+            entry.removed = false;
+        }
+    }
+
+    /// Notifications were lost, perhaps the one saying where something went.
+    pub fn forget_moved_out(&mut self) {
+        for entry in self.pending.values_mut() {
+            entry.moved_out = false;
+        }
+    }
+
+    /// Whether `path`, or something in it, is still to be sent as a move.
+    pub fn is_moving(&self, path: &Path) -> bool {
+        self.pending.values().any(|entry| {
+            let origin = entry.moved_from.as_deref().filter(|_| !entry.moved_out);
+            origin.is_some_and(|from| from.starts_with(path) || path.starts_with(from))
+        })
+    }
+
     /// Queue a path nothing reported, such as the contents of a folder that
     /// arrived complete. An event already waiting for it is left alone.
     pub fn queue(&mut self, path: PathBuf, now: Instant) {
-        self.pending.entry(path).or_insert(Pending {
-            removed: false,
-            moved_from: None,
-            attempts: 0,
-            due: now,
-        });
+        self.pending.entry(path).or_insert(Pending::new(now));
     }
 
     /// Put a change back that could not be sent. A newer event for the path
     /// keeps its own timing, but a deletion or rename is not forgotten.
     pub fn defer(&mut self, change: LocalChange, due: Instant) {
         let entry = self.pending.entry(change.path).or_insert(Pending {
-            removed: false,
-            moved_from: None,
             attempts: change.attempts,
-            due,
+            ..Pending::new(due)
         });
         entry.removed |= change.removed;
+        entry.moved_out |= change.moved_out;
         if entry.moved_from.is_none() {
             entry.moved_from = change.moved_from;
         }
@@ -249,14 +302,13 @@ impl LocalChanges {
                     path: path.clone(),
                     removed: entry.removed,
                     moved_from: entry.moved_from.take(),
+                    moved_out: entry.moved_out,
                     attempts: entry.attempts,
                 });
             }
             !settled
         });
-        // Something that was renamed here replaces whatever was removed.
-        let gone = |change: &LocalChange| change.removed && change.moved_from.is_none();
-        ready.sort_by(|a, b| match (gone(a), gone(b)) {
+        ready.sort_by(|a, b| match (a.is_gone(), b.is_gone()) {
             (true, true) => b.path.cmp(&a.path),
             (false, false) => a.path.cmp(&b.path),
             (a, b) => a.cmp(&b),
@@ -416,6 +468,32 @@ mod tests {
             settle_moves(&events),
             [at("/a", None), at("/b", Some("/a"))]
         );
+    }
+
+    #[test]
+    fn only_a_rename_without_a_destination_is_moved_out() {
+        let [from, to, both] = rename("/a", "/b");
+        let now = Instant::now();
+        let later = now + Duration::from_millis(DEBOUNCE_MS);
+        let moved_out = |events: &[&Event], lost: bool| {
+            let mut changes = LocalChanges::default();
+            for event in events {
+                changes.feed(event, now);
+            }
+            if lost {
+                changes.forget_moved_out();
+            }
+            let ready = changes.take_ready(later).into_iter();
+            ready.filter(|c| c.moved_out).map(|c| c.path).collect()
+        };
+        let none: [PathBuf; 0] = [];
+        let out: Vec<PathBuf> = moved_out(&[&from], false);
+        assert_eq!(out, [PathBuf::from("/a")]);
+        let out: Vec<PathBuf> = moved_out(&[&from, &to, &both], false);
+        assert_eq!(out, none);
+        // Notifications were lost, so the destination may be one of them.
+        let out: Vec<PathBuf> = moved_out(&[&from], true);
+        assert_eq!(out, none);
     }
 
     #[test]

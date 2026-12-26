@@ -23,12 +23,19 @@ impl SyncEngine {
             {
                 Ok(Some(event)) => {
                     let now = Instant::now();
-                    if event.need_rescan() {
-                        warn!("Local change notifications were lost — checking tracked files");
-                        scan_at = Some(now);
+                    // Take everything that arrived while changes were being
+                    // sent. Half a rename would look like a file moved out.
+                    let waiting = watcher.events.len();
+                    let rest = std::iter::from_fn(|| watcher.events.try_recv().ok());
+                    for event in std::iter::once(event).chain(rest.take(waiting)) {
+                        // Also while paused: resuming must find these changes.
+                        changes.feed(&event, now);
+                        if event.need_rescan() {
+                            warn!("Local change notifications were lost — checking tracked files");
+                            scan_at = Some(now);
+                            changes.forget_moved_out();
+                        }
                     }
-                    // Also while paused: resuming must find these changes.
-                    changes.feed(&event, now);
                 }
                 Ok(None) => {
                     warn!("Local watcher channel closed (notify backend died?) — exiting loop");
@@ -289,8 +296,7 @@ mod tests {
             let change = LocalChange {
                 path: path.clone(),
                 removed,
-                moved_from: None,
-                attempts: 0,
+                ..Default::default()
             };
             let mut changes = LocalChanges::default();
             let now = Instant::now();

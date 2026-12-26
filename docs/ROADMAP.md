@@ -61,6 +61,11 @@ for OneDrive on Linux.
     a provider should ordinarily require changes only in its adapter, its
     registration with the application, and its tests. The shared engine,
     filesystem backends, storage, and controls consume a common contract.
+13. **Moving a file out of the sync directory deletes it from OneDrive.** This
+    includes the desktop trash, and applies only to the revision this device
+    had. A newer one stays and comes back. Moving a file elsewhere to keep a
+    local copy therefore removes it from OneDrive too, as moving it to another
+    disk always has.
 
 ## 3. Current milestones
 
@@ -88,8 +93,8 @@ sign-in flows. Live personal and work or school account checks remain under
 ### M1 - Delta and full local sync
 
 Delta polling, local watcher events, create/update/delete, selected folders,
-exclusions, and non-FUSE downloads are implemented. Moves out of the sync
-directory and changes made while the daemon is stopped remain under
+exclusions, and non-FUSE downloads are implemented. Changes
+made while the daemon is stopped remain under
 [S](TASKS.md#s-full-local-sync).
 
 ### M2 - FUSE Files On-Demand

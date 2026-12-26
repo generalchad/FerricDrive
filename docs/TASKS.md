@@ -115,24 +115,6 @@ and protected cache contents survive. Investigate sustained growth.
 
 [CONTEXT](CONTEXT.md#full-local-sync) describes the current rules.
 
-### S1. Decide what moving a file out of the sync directory means
-
-Renames and moves inside the sync directory are sent as moves. A file or folder
-moved out of it, including to the desktop trash, stays on OneDrive and is
-downloaded again by the next full listing. No bytes are lost.
-
-Decide whether this deletes the item from OneDrive. If so, send it like any
-other local delete, with the last known ETag. The watcher reports only the old
-name for these, and a file renamed into an excluded name or an unselected
-folder is the same case.
-
-Renaming onto a file that is already synced sends the new content to that item
-and leaves the renamed one on OneDrive as well. Settle it with the same
-decision, since it also means deleting an item whose file still exists.
-
-**Done when** the decision is recorded, and moving out, to the trash and onto a
-synced file each have a test, including a newer revision on OneDrive.
-
 ### S2. Notice files created or deleted while the daemon was stopped
 
 The startup check only covers edits to tracked files. A missing file may be
@@ -155,7 +137,9 @@ Compare the exported copy privately before resuming.
 - Install, upgrade, uninstall, and purge on a clean Linux user account.
 - In full local sync, verify against a real drive that a delete with an outdated
   ETag and a folder create under an existing name are refused as in the mocks,
-  and that a move with an outdated ETag or onto a taken name is too.
+  and that a move with an outdated ETag or onto a taken name is too. Move a file
+  and a folder to the desktop trash, check the OneDrive recycle bin, then
+  restore them from the trash.
 - Verify Dolphin overlays and service menus on supported KDE releases.
 
 These require human/operator confirmation; automated tests are necessary but

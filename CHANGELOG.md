@@ -34,6 +34,11 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   sharing links and version history, instead of being uploaded again while the
   old one stayed on OneDrive.
 
+- Moving a file or folder out of the sync directory in full local sync, for
+  example to the desktop trash, now deletes it from OneDrive. It used to stay
+  there and come back later. A version on OneDrive that is newer than yours is
+  kept. To keep a file on both sides, copy it out instead of moving it.
+
 - Full local sync follows renames and moves made on OneDrive: the local file
   or folder moves with them instead of leaving the old copy behind. Anything
   already at the new name is kept, and edited files stay untouched.

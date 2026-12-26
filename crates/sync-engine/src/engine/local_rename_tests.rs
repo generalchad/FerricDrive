@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wiremock::{
-    matchers::{header, method, path},
+    matchers::{header, method, path, path_regex},
     Mock, MockServer, Request, ResponseTemplate,
 };
 
@@ -37,6 +37,12 @@ async fn accept_moves(server: &MockServer) {
                 "parentReference": body["parentReference"],
             }))
         })
+        .mount(server)
+        .await;
+    // No folder holds anything this device does not know of.
+    Mock::given(method("GET"))
+        .and(path_regex("/children$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
         .mount(server)
         .await;
     accept_changes(server).await;
@@ -91,9 +97,8 @@ async fn send_rename(sync: &SyncEngine, from: &Path, to: &Path) -> LocalChanges 
 fn renamed(from: &Path, to: &Path) -> LocalChange {
     LocalChange {
         path: to.to_owned(),
-        removed: false,
         moved_from: Some(from.to_owned()),
-        attempts: 0,
+        ..Default::default()
     }
 }
 
@@ -554,20 +559,228 @@ async fn a_folder_renamed_over_a_tracked_one_still_sends_its_contents() {
 
     // Replaces the empty folder, whose item is still on OneDrive.
     let mut changes = rename(sync, &dir, &dir.with_file_name("Empty")).await;
-    for _ in 0..3 {
-        sync.send_local_changes(&mut changes, Instant::now()).await;
-    }
+    drain(sync, &mut changes).await;
 
-    assert!(changes.waiting().is_empty());
+    // The files keep their items, and the old folders go once they are empty.
     let mut sent = mutations(server).await;
     sent.sort();
     assert_eq!(
         sent,
         [
+            "DELETE /me/drive/items/dir",
+            "DELETE /me/drive/items/sub",
+            "PATCH /me/drive/items/a",
+            "PATCH /me/drive/items/b",
             "POST /me/drive/items/empty/children",
-            "PUT /me/drive/items/Sub:/b.txt:/content",
-            "PUT /me/drive/items/empty:/a.txt:/content",
         ]
+    );
+}
+
+/// Send until nothing is waiting.
+async fn drain(sync: &SyncEngine, changes: &mut LocalChanges) {
+    for _ in 0..10 {
+        sync.send_local_changes(changes, Instant::now()).await;
+    }
+    assert!(changes.waiting().is_empty(), "{:?}", changes.waiting());
+}
+
+fn moved_out(path: &Path) -> LocalChange {
+    LocalChange {
+        path: path.to_owned(),
+        moved_out: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_folder_moved_out_is_deleted_item_by_item() {
+    let Setup { server, sync, .. } = &setup().await;
+    let dir = synced_tree(sync, server).await;
+    server.reset().await;
+    accept_moves(server).await;
+    fs::rename(&dir, dir.parent().unwrap().with_file_name("Outside")).unwrap();
+
+    let mut changes = LocalChanges::default();
+    changes.defer(moved_out(&dir), Instant::now());
+    drain(sync, &mut changes).await;
+
+    assert_eq!(
+        mutations(server).await,
+        [
+            "DELETE /me/drive/items/a",
+            "DELETE /me/drive/items/b",
+            "DELETE /me/drive/items/sub",
+            "DELETE /me/drive/items/dir",
+        ]
+    );
+    let requests = server.received_requests().await.unwrap();
+    let revisions = requests
+        .iter()
+        .filter(|r| r.headers.contains_key("if-match"));
+    assert_eq!(revisions.count(), 2, "both files, against their revision");
+}
+
+#[tokio::test]
+async fn a_newer_revision_survives_moving_the_file_out() {
+    let Setup {
+        server, sync, doc, ..
+    } = &setup().await;
+    server.reset().await;
+    Mock::given(method("DELETE"))
+        .and(header("If-Match", "e1"))
+        .respond_with(ResponseTemplate::new(412))
+        .expect(1)
+        .mount(server)
+        .await;
+    fs::remove_file(doc).unwrap();
+    let mut changes = LocalChanges::default();
+    changes.defer(moved_out(doc), Instant::now());
+    drain(sync, &mut changes).await;
+
+    serve(server, "doc", b"theirs").await;
+    sync.sync_item(&Remote::file("doc", "doc.txt", "e2", b"theirs").item())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(doc).unwrap(), b"theirs");
+}
+
+/// The watch on a folder made a moment earlier may not be up, and then nothing
+/// says that the file went there.
+#[tokio::test]
+async fn a_file_moved_into_a_folder_too_new_to_watch_keeps_its_item() {
+    let Setup {
+        server, sync, doc, ..
+    } = &setup().await;
+    server.reset().await;
+    accept_moves(server).await;
+    let deep = doc.with_file_name("New").join("Deep");
+    fs::create_dir_all(&deep).unwrap();
+    fs::rename(doc, deep.join("renamed.txt")).unwrap();
+
+    let now = Instant::now();
+    let mut changes = LocalChanges::default();
+    changes.queue(doc.with_file_name("New"), now);
+    changes.defer(moved_out(doc), now);
+    drain(sync, &mut changes).await;
+
+    assert_eq!(
+        mutations(server).await,
+        [
+            "POST /me/drive/items/root/children",
+            "POST /me/drive/items/New/children",
+            PATCH_DOC,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_deletion_waits_for_a_move_that_has_not_succeeded() {
+    let Setup { server, sync, .. } = &setup().await;
+    let dir = synced_tree(sync, server).await;
+    fresh_drive(server).await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(403))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    accept_moves(server).await;
+    // One file is kept in a new folder, the rest is moved out.
+    let new = dir.with_file_name("New");
+    fs::create_dir(&new).unwrap();
+    fs::rename(dir.join("a.txt"), new.join("a.txt")).unwrap();
+    fs::rename(&dir, dir.parent().unwrap().with_file_name("Outside")).unwrap();
+
+    let now = Instant::now();
+    let mut changes = LocalChanges::default();
+    changes.queue(new, now);
+    changes.defer(moved_out(&dir), now);
+    for _ in 0..5 {
+        sync.send_local_changes(&mut changes, now).await;
+    }
+    let create = "POST /me/drive/items/root/children";
+    let keep = "PATCH /me/drive/items/a";
+    assert_eq!(mutations(server).await, [create, keep]);
+
+    for _ in 0..5 {
+        let later = now + Duration::from_secs(3600);
+        sync.send_local_changes(&mut changes, later).await;
+    }
+    assert!(changes.waiting().is_empty());
+    assert_eq!(
+        mutations(server).await,
+        [
+            create,
+            keep,
+            keep,
+            "DELETE /me/drive/items/b",
+            "DELETE /me/drive/items/sub",
+            "DELETE /me/drive/items/dir",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_new_folder_and_a_move_into_it_at_once_never_delete() {
+    let watched = Watched::start().await;
+    accept_moves(&watched.server).await;
+    fs::create_dir(watched.path("New")).unwrap();
+    fs::rename(watched.path("doc.txt"), watched.path("New/doc.txt")).unwrap();
+
+    received(&watched.server, PATCH_DOC).await;
+    watched.settle("done").await;
+    assert_eq!(
+        watched.sent().await,
+        ["POST /me/drive/items/root/children", PATCH_DOC]
+    );
+}
+
+#[tokio::test]
+async fn a_file_renamed_and_then_moved_out_or_deleted_is_deleted() {
+    for deleted in [false, true] {
+        let watched = Watched::start().await;
+        accept_moves(&watched.server).await;
+        let renamed = watched.path("new.txt");
+        fs::rename(watched.path("doc.txt"), &renamed).unwrap();
+        if deleted {
+            fs::remove_file(renamed).unwrap();
+        } else {
+            fs::rename(renamed, watched.temp.path().join("new.txt")).unwrap();
+        }
+        received(&watched.server, "DELETE /me/drive/items/doc").await;
+        watched.settle("done").await;
+        assert_eq!(watched.sent().await, ["DELETE /me/drive/items/doc"]);
+    }
+}
+
+#[tokio::test]
+async fn a_file_renamed_over_another_is_deleted_once_its_content_is_sent() {
+    let Setup {
+        server, sync, doc, ..
+    } = &setup().await;
+    serve(server, "b", b"b").await;
+    sync.sync_item(&Remote::file("b", "b.txt", "b1", b"b").item())
+        .await
+        .unwrap();
+    fresh_drive(server).await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(403))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    accept_moves(server).await;
+    let upload = "PUT /me/drive/items/root:/b.txt:/content";
+
+    let mut changes = rename(sync, doc, &doc.with_file_name("b.txt")).await;
+    sync.send_local_changes(&mut changes, Instant::now()).await;
+    assert_eq!(mutations(server).await, [upload]);
+
+    let later = Instant::now() + Duration::from_secs(3600);
+    sync.send_local_changes(&mut changes, later).await;
+    sync.send_local_changes(&mut changes, later).await;
+    assert!(changes.waiting().is_empty());
+    assert_eq!(
+        mutations(server).await,
+        [upload, upload, "DELETE /me/drive/items/doc"]
     );
 }
 

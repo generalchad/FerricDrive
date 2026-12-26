@@ -45,6 +45,8 @@ struct FollowUp {
     list: Vec<PathBuf>,
     /// A folder whose rows moved from the first path to the second.
     moved: Option<(PathBuf, PathBuf)>,
+    /// Paths whose items are to be deleted once everything else is settled.
+    gone: Vec<LocalChange>,
 }
 
 fn classify(error: &anyhow::Error) -> Failure {
@@ -125,6 +127,7 @@ impl SyncEngine {
     /// goes back to `changes`.
     pub(super) async fn send_local_changes(&self, changes: &mut LocalChanges, now: Instant) {
         let mut batch = VecDeque::from(changes.take_ready(now));
+        let mut listed = false;
         while let Some(mut change) = batch.pop_front() {
             if self.is_paused().await {
                 changes.defer(change, now);
@@ -133,6 +136,19 @@ impl SyncEngine {
             if changes.waits_for_folder(&change.path) {
                 changes.defer(change, now);
                 continue;
+            }
+            if change.moved_out {
+                // What was moved out may turn up in a folder that is new.
+                if listed {
+                    changes.defer(change, now);
+                    continue;
+                }
+                if changes.is_moving(change.moved_from.as_ref().unwrap_or(&change.path)) {
+                    changes.defer(change, now + PASS_RETRY);
+                    continue;
+                }
+            } else {
+                self.find_origin(&mut change, changes, &mut batch).await;
             }
             let mut follow_up = FollowUp::default();
             let result = self.send_local_change(&change, &mut follow_up).await;
@@ -146,6 +162,12 @@ impl SyncEngine {
                     warn!("Could not check a renamed folder for unsent edits: {e}");
                 }
             }
+            for gone in follow_up.gone {
+                if !changes.is_moving(&gone.path) || gone.path == change.path {
+                    changes.defer(gone, now);
+                }
+            }
+            listed |= !follow_up.list.is_empty();
             for folder in follow_up.list {
                 if let Err(e) = queue_contents(&folder, changes, now).await {
                     warn!("Could not list a new folder: {}", e.kind());
@@ -174,6 +196,35 @@ impl SyncEngine {
         }
         for rest in batch {
             changes.defer(rest, now);
+        }
+    }
+
+    /// Recognise a file whose rename was only seen from one end.
+    async fn find_origin(
+        &self,
+        change: &mut LocalChange,
+        changes: &mut LocalChanges,
+        batch: &mut VecDeque<LocalChange>,
+    ) {
+        if change.moved_from.is_some() || !self.is_sendable(&change.path) {
+            return;
+        }
+        let mut gone: Vec<PathBuf> = changes.moved_out().map(Path::to_owned).collect();
+        for later in batch.iter().filter(|later| later.moved_out) {
+            gone.push(later.path.clone());
+            gone.extend(later.moved_from.clone());
+        }
+        if gone.is_empty() {
+            return;
+        }
+        match self.moved_out_origin(&change.path, &gone).await {
+            Ok(Some(origin)) => {
+                changes.found(&origin);
+                batch.retain(|later| later.path != origin);
+                change.moved_from = Some(origin);
+            }
+            Ok(None) => {}
+            Err(e) => warn!("Could not look for a renamed file: {e}"),
         }
     }
 
@@ -229,6 +280,7 @@ impl SyncEngine {
         let real_dir = tokio::fs::symlink_metadata(path)
             .await
             .is_ok_and(|m| m.is_dir());
+        let mut replaced = None;
         if let (Some(from), true) = (&change.moved_from, exists(path).await) {
             if let Some(parent) = path.parent() {
                 self.ensure_folders(parent, &mut follow_up.list).await?;
@@ -240,6 +292,12 @@ impl SyncEngine {
                 }
                 // Its contents are sent as new, below folders that may exist.
                 Rename::Refused if real_dir => follow_up.list.extend(folders_from(path).await),
+                Rename::Replaced => {
+                    if real_dir {
+                        follow_up.list.extend(folders_from(path).await);
+                    }
+                    replaced = Some(from);
+                }
                 // An unsent edit travels with its file.
                 _ => {}
             }
@@ -251,9 +309,48 @@ impl SyncEngine {
                 self.ensure_folders(parent, &mut follow_up.list).await?;
             }
             self.upload_if_unsent(path).await?;
-        } else if change.removed {
-            self.send_local_delete(path).await?;
+        } else if change.removed || change.moved_out {
+            for gone in [Some(&change.path), change.moved_from.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                self.send_gone(gone, change, follow_up).await?;
+            }
         }
+        // Only now that its content is on OneDrive under the other name.
+        follow_up.gone.extend(replaced.map(|from| LocalChange {
+            path: from.clone(),
+            moved_out: true,
+            ..Default::default()
+        }));
+        Ok(())
+    }
+
+    /// Delete what was at `path` when `change` took it away.
+    ///
+    /// Deleting a folder reports everything in it, but moving it away reports
+    /// only the folder, and so does deleting it under a name not yet sent. Its contents are queued then, because each of them is
+    /// deleted against its own revision.
+    async fn send_gone(
+        &self,
+        path: &Path,
+        change: &LocalChange,
+        follow_up: &mut FollowUp,
+    ) -> anyhow::Result<()> {
+        let reported = change.removed && path == change.path;
+        let below = self.db.items_below(path).await?;
+        if reported || below.is_empty() || exists(path).await {
+            return self.send_local_delete(path).await;
+        }
+        let paths = below.into_iter().map(|row| row.local_path);
+        follow_up
+            .gone
+            .extend(paths.chain([path.to_owned()]).map(|path| LocalChange {
+                path,
+                removed: true,
+                moved_out: true,
+                ..Default::default()
+            }));
         Ok(())
     }
 

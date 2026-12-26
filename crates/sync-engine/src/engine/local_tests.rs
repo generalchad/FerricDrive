@@ -170,8 +170,7 @@ async fn send(sync: &SyncEngine, path: &Path, removed: bool) -> LocalChanges {
     let change = LocalChange {
         path: path.to_owned(),
         removed,
-        moved_from: None,
-        attempts: 0,
+        ..Default::default()
     };
     changes.defer(change, now);
     sync.send_local_changes(&mut changes, now).await;
@@ -234,11 +233,21 @@ async fn deleting_a_file_deletes_the_revision_this_device_had() {
 }
 
 #[tokio::test]
-async fn a_file_moved_out_of_the_sync_folder_is_not_deleted_from_onedrive() {
+async fn moving_a_file_out_deletes_the_revision_this_device_had() {
     let watched = Watched::start().await;
-    fs::rename(watched.path("doc.txt"), watched.temp.path().join("doc.txt")).unwrap();
+    let outside = watched.temp.path().join("doc.txt");
+    fs::rename(watched.path("doc.txt"), &outside).unwrap();
+
+    received(&watched.server, &format!("DELETE {DOC}")).await;
     watched.settle("done").await;
-    assert!(watched.sent().await.is_empty());
+    assert_eq!(watched.sent().await, [format!("DELETE {DOC}")]);
+    let requests = watched.server.received_requests().await.unwrap();
+    let delete = requests
+        .iter()
+        .find(|r| r.method.as_str() == "DELETE")
+        .unwrap();
+    assert_eq!(delete.headers.get("if-match").unwrap(), "e1");
+    assert_eq!(fs::read(outside).unwrap(), b"old");
 }
 
 #[tokio::test]

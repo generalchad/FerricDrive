@@ -7,7 +7,7 @@
 //! content instead, which leaves the original on OneDrive and loses nothing.
 
 use super::{
-    local_content::{exists, remote_content_unchanged},
+    local_content::{current_size_and_mtime, exists, remote_content_unchanged},
     SyncEngine,
 };
 use crate::{db::DbItem, state::SyncState};
@@ -22,6 +22,9 @@ pub(super) enum Rename {
     NotTracked,
     /// The old path is tracked, but its item must stay where it is.
     Refused,
+    /// The file or folder took the place of another tracked one. That item gets
+    /// the content, and the one from the old path is no longer needed.
+    Replaced,
 }
 
 /// A moved item, and whether its content is still the revision in our row.
@@ -58,6 +61,36 @@ fn folders_from_blocking(dir: PathBuf) -> Vec<PathBuf> {
 }
 
 impl SyncEngine {
+    /// Where an untracked file was before, if nothing reported its rename: the
+    /// watch on a folder created a moment earlier may not have been up yet.
+    ///
+    /// `gone` holds the paths something was moved away from. A rename keeps the
+    /// size and the nanosecond mtime, so exactly one missing file with both is
+    /// taken for the same one. The move itself is checked like any other.
+    pub(super) async fn moved_out_origin(
+        &self,
+        path: &Path,
+        gone: &[PathBuf],
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(current) = current_size_and_mtime(path).await else {
+            return Ok(None);
+        };
+        if self.db.get_item_by_path(path).await?.is_some() {
+            return Ok(None);
+        }
+        let mut origin = None;
+        for file in self.db.tracked_files().await? {
+            if file.recorded == Some(current)
+                && gone.iter().any(|gone| file.path.starts_with(gone))
+                && !exists(&file.path).await
+                && origin.replace(file.path).is_some()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(origin)
+    }
+
     /// What was at `from` is now at `to`, whose parent folder is on OneDrive.
     pub(super) async fn send_local_rename(&self, from: &Path, to: &Path) -> anyhow::Result<Rename> {
         let _layout = self.local_layout.lock().await;
@@ -86,11 +119,12 @@ impl SyncEngine {
             // An app that saves by renaming the original to a backup has put a
             // new file in its place. The item belongs to that one.
             || exists(from).await
-            // Something else is on OneDrive under this name.
-            || self.db.get_item_by_path(to).await?.is_some()
             || self.db.queued_upload_ids().await?.contains(&row.id)
         {
             return Ok(Rename::Refused);
+        }
+        if self.db.get_item_by_path(to).await?.is_some() {
+            return Ok(Rename::Replaced);
         }
         let name = to
             .file_name()

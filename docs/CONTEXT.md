@@ -232,16 +232,25 @@ non-excluded files. This mode does not mount FUSE.
 A filesystem event only queues its path. Once the path has been quiet for half
 a second the disk and the tracked row decide what to send, because a save can
 arrive as open, modify, close or as delete, create. A path is treated as
-deleted only if a delete was reported, it is still missing, and the sync
-directory itself is there. Files moved out of the sync directory stay on
-OneDrive.
+deleted only if a delete was reported or it was moved out of the sync directory,
+it is still missing, and the sync directory itself is there.
+
+Moving a file or folder out, including to the desktop trash, deletes it from
+OneDrive like any other local delete. The watcher then reports only the old name
+of a rename. The same happens if a file moves into a folder too new to be
+watched, so such a deletion waits until new folders have been listed. A new file
+with the size and nanosecond mtime of exactly one missing file is taken for that
+file, and the item moves instead. If notifications were lost, nothing counts as
+moved out. Renaming to an excluded name or into an unselected folder is not
+moving out: the item stays on OneDrive.
 
 A rename inside the sync directory is sent as a move, so the item keeps its ID,
 sharing links and version history. The queue remembers where a path came from,
 through several renames, and changes waiting inside a renamed folder follow it
 and wait until it has moved. The move is sent only if the old path is gone from
-disk and nothing else is tracked at the new one. This keeps an app that saves by
-renaming the original to a backup from moving the item.
+disk, which keeps an app that saves by renaming the original to a backup from
+moving the item. Renaming over another tracked file sends the content to that
+item instead, and once it has arrived the item from the old path is deleted.
 
 The move carries the last known ETag. If OneDrive refuses it, the item is looked
 up: new content does not stop the move, but the row then keeps its old revision
