@@ -317,6 +317,7 @@ impl SyncEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
 
     #[tokio::test]
     async fn cache_adoption_preserves_both_files_on_collision() {

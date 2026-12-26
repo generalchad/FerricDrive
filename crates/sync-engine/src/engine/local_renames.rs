@@ -6,8 +6,14 @@
 //! device last knew the item in. Whatever cannot be moved is sent as new
 //! content instead, which leaves the original on OneDrive and loses nothing.
 
-use super::local_content::{exists, remote_content_unchanged};
-use super::*;
+use super::{
+    local_content::{exists, remote_content_unchanged},
+    SyncEngine,
+};
+use crate::{db::DbItem, state::SyncState};
+use graph_client::{DriveItem, GraphError};
+use std::path::{Path, PathBuf};
+use tracing::info;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Rename {

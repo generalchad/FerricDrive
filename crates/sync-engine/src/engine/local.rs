@@ -270,6 +270,7 @@ impl SyncEngine {
 mod tests {
     use super::*;
     use crate::engine::test_support::engine;
+    use crate::watcher::LocalChange;
     use std::fs;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 

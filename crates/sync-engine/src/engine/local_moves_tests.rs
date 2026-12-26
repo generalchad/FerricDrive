@@ -2,11 +2,18 @@
 //! stray clean copy behind, and never replace a file that is already there.
 //! Crash points are tested by building the state each step would leave and
 //! replaying the same delta.
-use super::local_content_tests::{
-    conflict_copies, content_requests, deleted, folder, full_sync_engine, local_only_paths, names,
-    Remote,
+use super::{
+    local_content_tests::{
+        conflict_copies, content_requests, deleted, folder, full_sync_engine, local_only_paths,
+        names, Remote,
+    },
+    SyncEngine,
 };
-use super::*;
+use graph_client::DriveItem;
+use std::{
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc},
+};
 use wiremock::{
     matchers::{method, path},
     Mock, MockServer, ResponseTemplate,

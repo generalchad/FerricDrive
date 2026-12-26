@@ -1,12 +1,27 @@
 //! Full local sync must never replace or delete bytes OneDrive has not seen.
 //! Each test starts from a real first sync so the tracked row (and, once it
 //! exists, the local fingerprint) is whatever the engine itself recorded.
-use super::local_content::{set_aside, staging_path};
-use super::{test_support::engine, *};
-use crate::db::PendingUpload;
-use crate::quickxor::QuickXorHash;
+use super::{
+    local_content::{set_aside, staging_path},
+    test_support::engine,
+    SyncEngine,
+};
+use crate::{
+    db::PendingUpload,
+    quickxor::QuickXorHash,
+    state::{SyncEvent, SyncState},
+    watcher::LocalChanges,
+};
+use chrono::Utc;
+use graph_client::DriveItem;
 use serde_json::json;
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+use tokio::sync::broadcast;
 use wiremock::{
     matchers::{method, path},
     Mock, MockServer, ResponseTemplate,

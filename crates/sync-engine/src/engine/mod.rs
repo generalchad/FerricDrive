@@ -11,9 +11,8 @@ use crate::{
     config::Config,
     db::{Database, DbItem},
     state::{SyncEvent, SyncState},
-    watcher::{LocalChange, LocalChanges, LocalWatcher},
+    watcher::{LocalChanges, LocalWatcher},
 };
-use chrono::Utc;
 use dashmap::DashMap;
 use graph_client::{AuthManager, DeltaResponse, DriveItem, GraphClient, GraphError};
 use std::{
@@ -592,6 +591,7 @@ impl PathExt for Path {
 #[cfg(test)]
 mod test_support {
     use super::*;
+    use chrono::Utc;
     use graph_client::auth::TokenSet;
     use std::fs;
 

@@ -11,15 +11,28 @@
 //! Hashes, not timestamps, decide. Timestamps only serve as a cheap guard
 //! while hashing: if size or mtime move, the hash is not trusted.
 
-use super::local_moves::{FileMove, OldCopy};
-use super::*;
-use crate::db::LocalFile;
-use crate::quickxor::QuickXorHash;
+use super::{
+    local_moves::{FileMove, OldCopy},
+    PathExt, SyncEngine,
+};
+use crate::{
+    db::{DbItem, LocalFile},
+    quickxor::QuickXorHash,
+    state::{SyncEvent, SyncState},
+};
+use chrono::Utc;
+use graph_client::DriveItem;
 use sha2::{Digest, Sha256};
-use std::ffi::CString;
-use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::{
+    ffi::CString,
+    io::Read,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+};
+use tracing::{debug, error, info, warn};
 
 /// What is at a path, as far as a destructive decision may rely on it.
 pub(super) enum Observed {

@@ -6,11 +6,18 @@
 //! replaced (moves are no-replace), and every step leaves a state the next
 //! replay of the same delta recognises and finishes.
 
-use super::local_content::{
-    exists, observe, rename_noreplace, rename_noreplace_blocking, Observed,
+use super::{
+    local_content::{exists, observe, rename_noreplace, rename_noreplace_blocking, Observed},
+    SyncEngine,
 };
-use super::*;
-use std::os::unix::fs::MetadataExt;
+use crate::{db::DbItem, state::SyncState};
+use graph_client::DriveItem;
+use std::{
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
+use tracing::warn;
 
 /// A copy left at the old path because the new path was already occupied.
 /// It is removed after the new path is settled, and only if it is still the

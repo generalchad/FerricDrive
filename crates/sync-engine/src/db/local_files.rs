@@ -1,7 +1,10 @@
 //! Full local sync keeps real files in the sync directory, so the database
 //! must know which local bytes OneDrive already has. Only those may be
 //! replaced or removed when the remote changes.
-use super::*;
+use super::{row_to_item, write_item, Database, DbItem};
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use std::path::{Path, PathBuf};
 
 /// What a local file looked like when its bytes were last known to match
 /// OneDrive. `hash` is the QuickXorHash of the local bytes, so the record

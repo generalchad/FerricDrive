@@ -4,13 +4,24 @@
 //! decided from the disk and the tracked row when the path has settled, and
 //! nothing on OneDrive is removed unless this device knew its latest revision.
 
-use super::local_content::{current_size_and_mtime, exists};
-use super::local_renames::{folders_from, Rename};
-use super::uploads::{failure_reason, retry_delay, MAX_ATTEMPTS};
-use super::*;
-use crate::watcher::rebase_origin;
-use std::collections::VecDeque;
-use std::time::Duration;
+use super::{
+    local_content::{current_size_and_mtime, exists},
+    local_renames::{folders_from, Rename},
+    uploads::{failure_reason, retry_delay, MAX_ATTEMPTS},
+    SyncEngine,
+};
+use crate::{
+    db::DbItem,
+    state::{SyncEvent, SyncState},
+    watcher::{rebase_origin, LocalChange, LocalChanges},
+};
+use graph_client::GraphError;
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use tracing::{debug, error, warn};
 
 /// Wait before trying again when nothing can be sent at all.
 pub(super) const PASS_RETRY: Duration = Duration::from_secs(30);

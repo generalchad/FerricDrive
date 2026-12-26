@@ -1,6 +1,9 @@
 //! Row updates for items OneDrive moved or renamed. The files move first; these
 //! make the rows match, and replaying them after a crash converges.
-use super::*;
+use super::Database;
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use std::path::Path;
 
 impl Database {
     /// Point one item's row at its new path and name. Another row that owns the

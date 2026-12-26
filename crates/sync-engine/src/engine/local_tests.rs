@@ -1,11 +1,21 @@
 //! Full local sync: what local changes send to OneDrive. The watcher tests use
 //! real filesystem events, because their order is what has gone wrong before.
-use super::local_content_tests::{folder, full_sync_engine, names, serve, Remote};
-use super::*;
+use super::{
+    local_content_tests::{folder, full_sync_engine, names, serve, Remote},
+    SyncEngine,
+};
+use crate::{
+    state::{SyncEvent, SyncState},
+    watcher::{LocalChange, LocalChanges},
+};
 use serde_json::json;
-use std::fs;
-use std::io::Write;
-use std::time::Duration;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use wiremock::{
     matchers::{header, method, path, query_param},
     Mock, MockServer, Request, ResponseTemplate,

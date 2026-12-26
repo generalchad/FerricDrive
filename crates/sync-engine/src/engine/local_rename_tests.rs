@@ -1,12 +1,24 @@
 //! Full local sync: local renames and moves keep their OneDrive item.
-use super::local_content_tests::{
-    conflict_copies, folder, full_sync_engine, names, serve, set_mtime, Remote,
+use super::{
+    local_content_tests::{
+        conflict_copies, folder, full_sync_engine, names, serve, set_mtime, Remote,
+    },
+    local_tests::{accept_changes, mutations, received, synced_doc, Watched},
+    SyncEngine,
 };
-use super::local_tests::{accept_changes, mutations, received, synced_doc, Watched};
-use super::*;
+use crate::{
+    db::DbItem,
+    state::SyncState,
+    watcher::{LocalChange, LocalChanges},
+};
+use graph_client::DriveItem;
 use serde_json::{json, Value};
-use std::fs;
-use std::time::Duration;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use wiremock::{
     matchers::{header, method, path},
     Mock, MockServer, Request, ResponseTemplate,
