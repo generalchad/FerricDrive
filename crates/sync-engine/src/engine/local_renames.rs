@@ -94,7 +94,7 @@ impl SyncEngine {
         }
         let name = to
             .file_name()
-            .and_then(|name| name.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .ok_or_else(|| anyhow::anyhow!("invalid file name"))?;
         let parent_id = self.parent_id(to.parent().unwrap_or(to)).await?;
         let Some(moved) = self.move_on_onedrive(&row, &parent_id, name).await? else {

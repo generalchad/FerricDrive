@@ -145,7 +145,7 @@ async fn discard_staging(dest: &Path, item_id: &str) {
 fn conflict_name(path: &Path, timestamp: &str, attempt: u32) -> String {
     let stem = path
         .file_stem()
-        .and_then(|s| s.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("conflict");
     let ext = path.file_extension_str().unwrap_or_default();
     let counter = if attempt == 0 {
