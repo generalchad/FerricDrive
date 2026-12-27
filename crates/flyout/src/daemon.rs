@@ -1,8 +1,7 @@
 //! Blocking D-Bus client for the daemon, polled from the UI thread on a
 //! short interval. All calls degrade gracefully when the daemon is away.
 
-use zbus::blocking::Connection;
-use zbus::proxy;
+use zbus::{block_on, proxy, Connection};
 
 #[proxy(
     interface = "com.onedrive.linux1",
@@ -10,23 +9,23 @@ use zbus::proxy;
     default_path = "/com/onedrive/linux1"
 )]
 pub trait OneDriveControl {
-    fn get_state_counts(&self) -> zbus::Result<Vec<(String, u32)>>;
-    fn is_paused(&self) -> zbus::Result<bool>;
-    fn get_quota(&self) -> zbus::Result<(u64, u64)>;
-    fn get_recent(&self) -> zbus::Result<Vec<(String, String, i64)>>;
-    fn pause(&self) -> zbus::Result<()>;
-    fn resume(&self) -> zbus::Result<()>;
-    fn needs_auth(&self) -> zbus::Result<bool>;
-    fn get_progress(&self) -> zbus::Result<String>;
-    fn pending_uploads(&self) -> zbus::Result<u32>;
-    fn top_level_folders(&self) -> zbus::Result<Vec<String>>;
-    fn get_conflicts(&self) -> zbus::Result<Vec<(String, String)>>;
-    fn cache_usage(&self) -> zbus::Result<u64>;
-    fn free_up_space(&self) -> zbus::Result<u64>;
-    fn get_pinned(&self) -> zbus::Result<Vec<(String, u64)>>;
-    fn pin_item(&self, path: String) -> zbus::Result<()>;
-    fn unpin_item(&self, path: String) -> zbus::Result<()>;
-    fn start_auth(&self) -> zbus::Result<(String, String, String)>;
+    async fn get_state_counts(&self) -> zbus::Result<Vec<(String, u32)>>;
+    async fn is_paused(&self) -> zbus::Result<bool>;
+    async fn get_quota(&self) -> zbus::Result<(u64, u64)>;
+    async fn get_recent(&self) -> zbus::Result<Vec<(String, String, i64)>>;
+    async fn pause(&self) -> zbus::Result<()>;
+    async fn resume(&self) -> zbus::Result<()>;
+    async fn needs_auth(&self) -> zbus::Result<bool>;
+    async fn get_progress(&self) -> zbus::Result<String>;
+    async fn pending_uploads(&self) -> zbus::Result<u32>;
+    async fn top_level_folders(&self) -> zbus::Result<Vec<String>>;
+    async fn get_conflicts(&self) -> zbus::Result<Vec<(String, String)>>;
+    async fn cache_usage(&self) -> zbus::Result<u64>;
+    async fn free_up_space(&self) -> zbus::Result<u64>;
+    async fn get_pinned(&self) -> zbus::Result<Vec<(String, u64)>>;
+    async fn pin_item(&self, path: String) -> zbus::Result<()>;
+    async fn unpin_item(&self, path: String) -> zbus::Result<()>;
+    async fn start_auth(&self) -> zbus::Result<(String, String, String)>;
 }
 
 /// One UI-ready snapshot of everything the window shows.
@@ -59,14 +58,15 @@ pub struct Snapshot {
 const SERVICE: &str = "onedrive-linux.service";
 
 pub struct DaemonClient {
-    proxy: Option<OneDriveControlProxyBlocking<'static>>,
+    proxy: Option<OneDriveControlProxy<'static>>,
 }
 
 impl DaemonClient {
     pub fn connect() -> Self {
-        let proxy = Connection::session()
-            .ok()
-            .and_then(|conn| OneDriveControlProxyBlocking::new(&conn).ok());
+        let proxy = block_on(async {
+            let conn = Connection::session().await.ok()?;
+            OneDriveControlProxy::new(&conn).await.ok()
+        });
         Self { proxy }
     }
 
@@ -89,25 +89,29 @@ impl DaemonClient {
     pub fn reachable(&self) -> bool {
         self.proxy
             .as_ref()
-            .is_some_and(|proxy| proxy.is_paused().is_ok())
+            .is_some_and(|proxy| block_on(proxy.is_paused()).is_ok())
     }
 
     pub fn fetch(&self) -> Snapshot {
         let Some(proxy) = &self.proxy else {
             return Snapshot::default();
         };
+        block_on(Self::fetch_async(proxy))
+    }
+
+    async fn fetch_async(proxy: &OneDriveControlProxy<'_>) -> Snapshot {
         // Counts, not the item table: this runs every couple of seconds, and a
         // large drive has hundreds of thousands of items.
-        let Ok(counts) = proxy.get_state_counts() else {
+        let Ok(counts) = proxy.get_state_counts().await else {
             return Snapshot::default();
         };
 
         let mut snap = Snapshot {
             reachable: true,
-            paused: proxy.is_paused().unwrap_or(false),
-            needs_auth: proxy.needs_auth().unwrap_or(false),
-            progress: proxy.get_progress().unwrap_or_default(),
-            pending_uploads: proxy.pending_uploads().unwrap_or(0),
+            paused: proxy.is_paused().await.unwrap_or(false),
+            needs_auth: proxy.needs_auth().await.unwrap_or(false),
+            progress: proxy.get_progress().await.unwrap_or_default(),
+            pending_uploads: proxy.pending_uploads().await.unwrap_or(0),
             ..Default::default()
         };
         for (state, count) in &counts {
@@ -124,15 +128,15 @@ impl DaemonClient {
         // Only fetched when something is actually conflicted, so the common
         // case costs nothing.
         if snap.errors > 0 {
-            snap.conflicts = proxy.get_conflicts().unwrap_or_default();
+            snap.conflicts = proxy.get_conflicts().await.unwrap_or_default();
         }
-        snap.cache_usage = proxy.cache_usage().unwrap_or(0);
-        snap.pinned = proxy.get_pinned().unwrap_or_default();
-        if let Ok((used, total)) = proxy.get_quota() {
+        snap.cache_usage = proxy.cache_usage().await.unwrap_or(0);
+        snap.pinned = proxy.get_pinned().await.unwrap_or_default();
+        if let Ok((used, total)) = proxy.get_quota().await {
             snap.quota_used = used;
             snap.quota_total = total;
         }
-        if let Ok(recent) = proxy.get_recent() {
+        if let Ok(recent) = proxy.get_recent().await {
             snap.recent = recent
                 .into_iter()
                 .map(|(path, state, ts)| {
@@ -158,23 +162,27 @@ impl DaemonClient {
     pub fn top_level_folders(&self) -> Vec<String> {
         self.proxy
             .as_ref()
-            .and_then(|p| p.top_level_folders().ok())
+            .and_then(|p| block_on(p.top_level_folders()).ok())
             .unwrap_or_default()
     }
 
     /// Kick off the device-code flow. Returns (message, user code, url).
     pub fn start_auth(&self) -> Option<(String, String, String)> {
-        self.proxy.as_ref().and_then(|p| p.start_auth().ok())
+        self.proxy
+            .as_ref()
+            .and_then(|p| block_on(p.start_auth()).ok())
     }
 
     /// Keep an item on this device, or stop keeping it.
     pub fn set_pinned(&self, path: &str, pinned: bool) {
         if let Some(proxy) = &self.proxy {
-            let _ = if pinned {
-                proxy.pin_item(path.to_string())
-            } else {
-                proxy.unpin_item(path.to_string())
-            };
+            let _ = block_on(async {
+                if pinned {
+                    proxy.pin_item(path.to_string()).await
+                } else {
+                    proxy.unpin_item(path.to_string()).await
+                }
+            });
         }
     }
 
@@ -182,13 +190,19 @@ impl DaemonClient {
     pub fn free_up_space(&self) -> u64 {
         self.proxy
             .as_ref()
-            .and_then(|p| p.free_up_space().ok())
+            .and_then(|p| block_on(p.free_up_space()).ok())
             .unwrap_or(0)
     }
 
     pub fn set_paused(&self, pause: bool) {
         if let Some(proxy) = &self.proxy {
-            let _ = if pause { proxy.pause() } else { proxy.resume() };
+            let _ = block_on(async {
+                if pause {
+                    proxy.pause().await
+                } else {
+                    proxy.resume().await
+                }
+            });
         }
     }
 }

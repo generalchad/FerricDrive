@@ -137,13 +137,11 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
         progress: Default::default(),
         quota: quota::QuotaCache::new(graph),
     };
-    let (a, b) = tokio::net::UnixStream::pair().unwrap();
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
     let service = Builder::unix_stream(a)
         .server(zbus::Guid::generate())
-        .unwrap()
         .p2p()
         .serve_at("/com/onedrive/linux1", api)
-        .unwrap()
         .build();
     let client = Builder::unix_stream(b).p2p().build();
     let (_service, client) = tokio::try_join!(service, client).unwrap();
