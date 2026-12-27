@@ -233,6 +233,36 @@ impl SyncEngine {
         })
     }
 
+    /// Record local entries left under `old` after a partial or merged folder
+    /// move, and return the descendant IDs whose rows must be dropped.
+    async fn record_left_behind(
+        &self,
+        old: &Path,
+        new: &Path,
+        moved: &[PathBuf],
+    ) -> anyhow::Result<Vec<String>> {
+        let mut forget = Vec::new();
+        for below in self.db.items_below(old).await? {
+            if !self.stays_behind(&below, old, new, moved).await? {
+                continue;
+            }
+            if exists(&below.local_path).await {
+                let kept = if below.is_folder {
+                    KeptLocal::folder(&below.local_path)
+                } else {
+                    let observed = observe(&below.local_path).await;
+                    kept_from_observed(&below.local_path, &observed)
+                };
+                self.db.record_kept_local(&kept).await?;
+            }
+            forget.push(below.id);
+        }
+        if exists(old).await {
+            self.db.record_kept_local(&KeptLocal::folder(old)).await?;
+        }
+        Ok(forget)
+    }
+
     /// A tracked folder's row is at an old path but OneDrive now has it at
     /// `new`. Graph reports only the folder, not its children, so the
     /// directory and the rows of everything below it follow here.
@@ -299,26 +329,11 @@ impl SyncEngine {
         // fix on one directory moves nothing. Otherwise each row is checked
         // against what is on disk now, so a row never points at a file that
         // is not its own.
-        let mut forget = Vec::new();
-        if !renamed_whole && !same_dir {
-            for below in self.db.items_below(&old).await? {
-                if self.stays_behind(&below, &old, new, &moved).await? {
-                    if exists(&below.local_path).await {
-                        let kept = if below.is_folder {
-                            KeptLocal::folder(&below.local_path)
-                        } else {
-                            let observed = observe(&below.local_path).await;
-                            kept_from_observed(&below.local_path, &observed)
-                        };
-                        self.db.record_kept_local(&kept).await?;
-                    }
-                    forget.push(below.id);
-                }
-            }
-            if exists(&old).await {
-                self.db.record_kept_local(&KeptLocal::folder(&old)).await?;
-            }
-        }
+        let forget = if !renamed_whole && !same_dir {
+            self.record_left_behind(&old, new, &moved).await?
+        } else {
+            Vec::new()
+        };
         // Rows last. A crash before this replays as "old absent, new present".
         self.db
             .move_folder_rows(&row.id, &old, new, &item.name, &forget)
