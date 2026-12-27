@@ -68,7 +68,7 @@ fn must_wait(change: &LocalChange, changes: &LocalChanges, listed: bool) -> Opti
     if changes.waits_for_folder(&change.path) {
         return Some(Duration::ZERO);
     }
-    if !change.moved_out {
+    if !change.is_gone() {
         return None;
     }
     // What was moved out may turn up in a folder that is new.
@@ -93,22 +93,40 @@ async fn queue_contents(
     Ok(())
 }
 
+/// Whether a path is in the synced part of the sync directory. A folder
+/// that is excluded takes its contents with it.
+pub(super) fn is_sendable_path(
+    sync_dir: &Path,
+    sync_folders: &[String],
+    excluded_patterns: &[String],
+    path: &Path,
+) -> bool {
+    let Ok(relative) = path.strip_prefix(sync_dir) else {
+        return false;
+    };
+    // A rename event carries both names, so the watcher's own filter lets
+    // through a temporary or staging name paired with a real one.
+    let blocked = relative.components().any(|part| {
+        part.as_os_str().to_str().is_none_or(|name| {
+            crate::watcher::is_transient_name(name)
+                || crate::filters::is_excluded_name(name, excluded_patterns)
+        })
+    });
+    !relative.as_os_str().is_empty()
+        && !blocked
+        && crate::filters::is_selected_path(sync_dir, sync_folders, path)
+}
+
 impl SyncEngine {
     /// Whether a path is in the synced part of the sync directory. A folder
     /// that is excluded takes its contents with it.
-    fn is_sendable(&self, path: &Path) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.config.sync_dir) else {
-            return false;
-        };
-        // A rename event carries both names, so the watcher's own filter lets
-        // through a temporary or staging name paired with a real one.
-        let blocked = relative.components().any(|part| {
-            part.as_os_str().to_str().is_none_or(|name| {
-                crate::watcher::is_transient_name(name)
-                    || crate::filters::is_excluded_name(name, &self.config.excluded_patterns)
-            })
-        });
-        !relative.as_os_str().is_empty() && !blocked && self.is_selected(path)
+    pub(super) fn is_sendable(&self, path: &Path) -> bool {
+        is_sendable_path(
+            &self.config.sync_dir,
+            &self.config.sync_folders,
+            &self.config.excluded_patterns,
+            path,
+        )
     }
 
     /// Queue tracked files that are not the bytes last synced, for edits made
@@ -311,9 +329,9 @@ impl SyncEngine {
         if !self.is_sendable(path) {
             return Ok(());
         }
-        let real_dir = tokio::fs::symlink_metadata(path)
-            .await
-            .is_ok_and(|m| m.is_dir());
+        let meta = tokio::fs::symlink_metadata(path).await.ok();
+        let real_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
+        let real_file = meta.as_ref().is_some_and(std::fs::Metadata::is_file);
         let mut replaced = None;
         if let (Some(from), true) = (&change.moved_from, exists(path).await) {
             if let Some(parent) = path.parent() {
@@ -338,7 +356,7 @@ impl SyncEngine {
         }
         if real_dir {
             self.ensure_folders(path, &mut follow_up.list).await?;
-        } else if path.is_file() {
+        } else if real_file {
             if let Some(parent) = path.parent() {
                 self.ensure_folders(parent, &mut follow_up.list).await?;
             }
@@ -394,8 +412,8 @@ impl SyncEngine {
     /// is content this device never had: it stays, and comes back locally.
     async fn send_local_delete(&self, path: &Path) -> anyhow::Result<()> {
         let _layout = self.local_layout.lock().await;
-        // Without the sync directory every path looks deleted.
-        if !self.config.sync_dir.is_dir() {
+        // Without the verified sync directory every path looks deleted.
+        if !self.sync_root_present().await? {
             return Ok(());
         }
         let Some(found) = self.db.get_item_by_path(path).await? else {

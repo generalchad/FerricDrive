@@ -4,7 +4,7 @@ mod moves;
 use crate::state::SyncState;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-pub use local_files::LocalFile;
+pub use local_files::{KeptLocal, LocalFile, TrackedItem};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
@@ -85,6 +85,7 @@ const MIGRATIONS: &[fn(&Connection) -> Result<()>] = &[
     Database::migrate_v3,
     Database::migrate_v4,
     Database::migrate_v5,
+    Database::migrate_v6,
 ];
 
 impl Database {
@@ -1573,7 +1574,7 @@ pub(crate) mod tests {
         drop(legacy);
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(schema_version(&db.conn.lock()), 5);
+        assert_eq!(schema_version(&db.conn.lock()), MIGRATIONS.len() as i32);
         assert!(db.get_item_by_id("a").await.unwrap().unwrap().pinned);
         assert!(db.get_item_by_id("b").await.unwrap().is_some());
         assert_eq!(db.due_uploads(1).await.unwrap()[0].attempts, 3);
@@ -1597,6 +1598,114 @@ pub(crate) mod tests {
             .execute("DELETE FROM items WHERE id='b'", [])
             .unwrap();
         assert!(db.local_file("b").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn upgrades_a_version_five_database_without_loss_and_tracks_kept_and_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        let legacy = Connection::open(&path).unwrap();
+        for migrate in &MIGRATIONS[..5] {
+            migrate(&legacy).unwrap();
+        }
+        legacy.pragma_update(None, "user_version", 5).unwrap();
+        legacy
+            .execute_batch(
+                "INSERT INTO items (id,local_path,name,pinned) VALUES ('a','/sync/a','a',1);
+                 INSERT INTO local_files (item_id,size,mtime_ns,hash,verified)
+                    VALUES ('a',12,34,'hash-a',1);
+                 INSERT INTO upload_queue (item_id,parent_id,name,source_path,attempts,next_attempt)
+                    VALUES ('a','parent','a','/cache/a',3,'2020-01-01T00:00:00+00:00');
+                 INSERT INTO local_modes (item_id,mode) VALUES ('a',493);",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(schema_version(&db.conn.lock()), 6);
+        assert!(db.get_item_by_id("a").await.unwrap().unwrap().pinned);
+        assert_eq!(
+            db.local_file("a").await.unwrap(),
+            Some(LocalFile {
+                size: 12,
+                mtime_ns: 34,
+                hash: "hash-a".into(),
+                verified: true,
+            })
+        );
+        assert_eq!(db.due_uploads(1).await.unwrap()[0].attempts, 3);
+        assert_eq!(db.all_modes().await.unwrap(), [("a".to_string(), 493)]);
+
+        assert!(db.local_sync_root().await.unwrap().is_none());
+        db.set_local_sync_root(Path::new("/sync"), "0123456789abcdef0123456789abcdef")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.local_sync_root().await.unwrap(),
+            Some((
+                PathBuf::from("/sync"),
+                "0123456789abcdef0123456789abcdef".to_string()
+            ))
+        );
+        db.set_local_sync_root(Path::new("/sync-new"), "fedcba9876543210fedcba9876543210")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.local_sync_root().await.unwrap(),
+            Some((
+                PathBuf::from("/sync-new"),
+                "fedcba9876543210fedcba9876543210".to_string()
+            ))
+        );
+
+        let kept_file = KeptLocal::file(
+            Path::new("/sync/kept.txt"),
+            &LocalFile {
+                size: 5,
+                mtime_ns: 99,
+                hash: "kept-hash".into(),
+                verified: false,
+            },
+        );
+        let kept_dir = KeptLocal::folder(Path::new("/sync/kept_dir"));
+        let kept_move = KeptLocal::unknown(Path::new("/sync/moved_here.txt"));
+        let kept_prune = KeptLocal::unknown(Path::new("/sync/vanished.txt"));
+        for kept in [&kept_file, &kept_dir, &kept_move, &kept_prune] {
+            db.record_kept_local(kept).await.unwrap();
+        }
+        assert_eq!(db.all_kept_local().await.unwrap().len(), 4);
+
+        db.delete_kept_local(&[PathBuf::from("/sync/vanished.txt")])
+            .await
+            .unwrap();
+        assert_eq!(db.all_kept_local().await.unwrap().len(), 3);
+
+        // Inserting a tracked row at a kept path clears its kept_local entry.
+        db.upsert_item(&test_item("new-kept", "/sync/kept.txt"))
+            .await
+            .unwrap();
+        assert!(!db
+            .all_kept_local()
+            .await
+            .unwrap()
+            .iter()
+            .any(|k| k.path == Path::new("/sync/kept.txt")));
+
+        // Updating a tracked row's local_path onto a kept path clears it too.
+        db.upsert_item(&test_item("mover", "/sync/old.txt"))
+            .await
+            .unwrap();
+        db.move_item_path("mover", Path::new("/sync/moved_here.txt"), "moved_here.txt")
+            .await
+            .unwrap();
+        let remaining: Vec<_> = db
+            .all_kept_local()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|k| k.path)
+            .collect();
+        assert_eq!(remaining, [PathBuf::from("/sync/kept_dir")]);
     }
 
     #[tokio::test]

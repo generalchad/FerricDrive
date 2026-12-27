@@ -16,8 +16,11 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   missed entirely before.
 
 - Full local sync keeps local changes that could not be sent at once. Changes
-  made while paused go out on resume, failed ones are retried, and files edited
-  while FerricDrive was not running are uploaded at the next start.
+  made while paused go out on resume, failed ones are retried, and files edited,
+  created, renamed, or deleted while FerricDrive was not running are synced at
+  the next start. A hidden `.ferricdrive-sync` marker prevents an unmounted
+  disk from looking like deletions, and files kept after a remote deletion are
+  not re-uploaded unless you edit them again.
 
 - Full local sync no longer sends files and folders back right after
   downloading them, which could create duplicate folders on OneDrive. Folders

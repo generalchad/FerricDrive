@@ -15,6 +15,10 @@ use tracing::warn;
 const IGNORED_SUFFIXES: &[&str] = &[".tmp", ".part", ".crdownload", ".swp", ".swo", ".kate-swp"];
 const IGNORED_PREFIXES: &[&str] = &["~$", ".~lock.", ".nfs"];
 
+/// Hidden marker placed in `sync_dir` to distinguish a missing/unmounted disk
+/// from files deleted while the daemon was stopped.
+pub(crate) const SYNC_DIR_MARKER: &str = ".ferricdrive-sync";
+
 /// Debounce window — events within this window for the same path are coalesced.
 const DEBOUNCE_MS: u64 = 500;
 
@@ -68,9 +72,10 @@ fn should_ignore_event(event: &Event) -> bool {
     })
 }
 
-/// Editor, lock and download-staging names that are never uploaded.
+/// Editor, lock, sync-root marker and download-staging names that are never uploaded.
 pub fn is_transient_name(name: &str) -> bool {
-    IGNORED_SUFFIXES.iter().any(|s| name.ends_with(s))
+    name == SYNC_DIR_MARKER
+        || IGNORED_SUFFIXES.iter().any(|s| name.ends_with(s))
         || IGNORED_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
@@ -257,6 +262,25 @@ impl LocalChanges {
     /// arrived complete. An event already waiting for it is left alone.
     pub fn queue(&mut self, path: PathBuf, now: Instant) {
         self.pending.entry(path).or_insert(Pending::new(now));
+    }
+
+    /// Queue a folder missing at startup as deleted. A live event already
+    /// waiting for the path is left alone.
+    pub fn queue_deleted(&mut self, path: PathBuf, now: Instant) {
+        self.pending.entry(path).or_insert(Pending {
+            removed: true,
+            ..Pending::new(now)
+        });
+    }
+
+    /// Queue a file missing at startup as moved out, so a matching new file
+    /// can be recognised as a rename and an unmatched one is deleted. A live
+    /// event already waiting for the path is left alone.
+    pub fn queue_missing_file(&mut self, path: PathBuf, now: Instant) {
+        self.pending.entry(path).or_insert(Pending {
+            moved_out: true,
+            ..Pending::new(now)
+        });
     }
 
     /// Put a change back that could not be sent. A newer event for the path
@@ -574,5 +598,44 @@ mod tests {
             .add_path(PathBuf::from("/dir/x.tmp"))
             .add_path(PathBuf::from("/dir/~$lock.docx"));
         assert!(should_ignore_event(&all_ignored));
+    }
+
+    #[test]
+    fn sync_dir_marker_is_ignored_as_transient() {
+        assert!(is_transient_name(SYNC_DIR_MARKER));
+        assert!(is_transient_name(&format!("{SYNC_DIR_MARKER}.tmp")));
+        let marker = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(PathBuf::from("/sync").join(SYNC_DIR_MARKER));
+        assert!(should_ignore_event(&marker));
+    }
+
+    #[test]
+    fn offline_queue_helpers_preserve_existing_events_and_order_deletes_last() {
+        let mut changes = LocalChanges::default();
+        let now = Instant::now();
+        // A live create already pending must not be overwritten as missing.
+        changes.feed(&event(CREATE, "/sync/live.txt"), now);
+        changes.queue_missing_file(PathBuf::from("/sync/live.txt"), now);
+        changes.queue_deleted(PathBuf::from("/sync/live.txt"), now);
+        changes.queue_missing_file(PathBuf::from("/sync/gone.txt"), now);
+        changes.queue_deleted(PathBuf::from("/sync/gone_dir"), now);
+        changes.queue_deleted(PathBuf::from("/sync/gone_dir/sub"), now);
+        changes.queue(PathBuf::from("/sync/new.txt"), now);
+
+        let ready = changes.take_ready(now + Duration::from_millis(DEBOUNCE_MS));
+        let summary: Vec<_> = ready
+            .iter()
+            .map(|c| (c.path.to_str().unwrap(), c.removed, c.moved_out))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("/sync/live.txt", false, false),
+                ("/sync/new.txt", false, false),
+                ("/sync/gone_dir/sub", true, false),
+                ("/sync/gone_dir", true, false),
+                ("/sync/gone.txt", false, true),
+            ]
+        );
     }
 }

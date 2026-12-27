@@ -120,8 +120,9 @@ authentication preference.
 
 `Database` opens SQLite in WAL mode. Its persistent tables cover items, delta
 links, selective-sync exclusions, upload retries and sessions, local POSIX
-modes, local-only symlinks, and the local file fingerprints of full local
-sync (`local_files`). A process should never edit the database
+modes, local-only symlinks, the local file fingerprints of full local sync
+(`local_files`), the sync-root marker (`local_sync_root`), and locally kept
+paths (`kept_local`). A process should never edit the database
 directly while the daemon is running.
 
 On open, SQLite’s `user_version` selects ordered migrations. Empty and
@@ -138,6 +139,20 @@ and 0 when they were sent but Graph reported different content (some accounts
 rewrite Office files on upload). Only verified records count as recoverable.
 The table is additive: version 4 data is untouched, and a missing record is
 safe, since decisions then fall back to the hash Graph reported.
+
+Schema version 6 adds two additive tables for full local sync across restarts.
+`local_sync_root` pairs the database with a hidden `.ferricdrive-sync` marker
+file inside `sync_dir` (random hex token, ignored by the watcher) so an
+unmounted or replaced disk cannot look like offline deletions. `kept_local`
+records files and folders intentionally left on disk when their `items` row
+was removed or moved away (for example, a modified file kept after a remote
+deletion or a leftover old copy after a remote move), together with the last
+observed size, mtime and QuickXorHash for regular files. Triggers on `items`
+clear a `kept_local` entry as soon as that path becomes tracked again.
+If `.ferricdrive-sync` is missing or mismatched while `local_sync_root` is
+set, full local sync pauses offline scans and deletes until the original sync
+directory returns rather than deleting remote content or overwriting the
+marker.
 
 `SyncState` is the cross-layer state vocabulary: synced, syncing, error,
 local-only, cloud-only, conflict, pinned, and partial. The FUSE xattr maps
@@ -273,12 +288,23 @@ accumulating and are sent on resume. Being offline, throttled or signed out
 holds everything without costing attempts; any other failure is retried with
 the upload queue's backoff and given up after eight attempts, with the item in
 error and the local file untouched. A conflict is not retried, since the next
-delta settles it. At startup, and when the kernel drops notifications, tracked
-files whose size or mtime differ from their record are checked and unsent edits
-queued. The first start after an upgrade can therefore read every file once.
-Missing and untracked files are not acted on by that check. Files created,
-deleted or renamed while the daemon was stopped are not sent, nor is a new file,
-rename or deletion that was still waiting when it stopped.
+delta settles it. At startup, and when the kernel drops notifications, full local sync checks
+the sync directory against SQLite once the `.ferricdrive-sync` marker matches
+`local_sync_root`. It queues edited tracked files, newly created files and
+folders, missing tracked files (matched against unique new files with the same
+size and nanosecond mtime as renames, otherwise deleted against their ETag),
+and missing tracked folders (deleted item by item). Paths recorded in
+`kept_local` are skipped so files kept after a remote deletion are not
+re-uploaded unless their bytes later change; kept folders are not recreated
+remotely, though new or edited files inside them are still sent. Vanished
+`kept_local` entries are pruned. On the first start after upgrading from a
+version without a marker, the marker is written only if at least one tracked
+item exists on disk, and offline deletes are skipped for that single boot.
+If the marker is missing or mismatched, or `sync_dir` changed, offline sync
+and live deletes pause with an error until the sync directory is mounted
+again, when the watcher is re-established. Renames and deletions that were
+still waiting in memory when the daemon stopped are recovered by the next
+startup scan.
 
 A local delete is sent with the last known ETag. If OneDrive has a newer
 revision, that revision stays and the next delta downloads it. Folders go after

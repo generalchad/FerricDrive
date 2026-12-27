@@ -30,6 +30,60 @@ pub struct TrackedFile {
     pub has_remote_hash: bool,
 }
 
+/// A tracked local item (file or folder) for offline-change detection.
+#[derive(Debug, Clone)]
+pub struct TrackedItem {
+    pub path: PathBuf,
+    pub is_folder: bool,
+    /// Size and mtime recorded with the last synced bytes (files only).
+    pub recorded: Option<(u64, i64)>,
+    /// Graph reported a hash, so the bytes can be compared without a record.
+    pub has_remote_hash: bool,
+}
+
+/// A local file or folder kept on disk when its OneDrive row was removed or
+/// moved away, so a restart does not mistake it for a new offline creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptLocal {
+    pub path: PathBuf,
+    pub is_folder: bool,
+    pub size: Option<u64>,
+    pub mtime_ns: Option<i64>,
+    pub hash: Option<String>,
+}
+
+impl KeptLocal {
+    pub fn folder(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            is_folder: true,
+            size: None,
+            mtime_ns: None,
+            hash: None,
+        }
+    }
+
+    pub fn file(path: &Path, file: &LocalFile) -> Self {
+        Self {
+            path: path.to_owned(),
+            is_folder: false,
+            size: Some(file.size),
+            mtime_ns: Some(file.mtime_ns),
+            hash: Some(file.hash.clone()),
+        }
+    }
+
+    pub fn unknown(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            is_folder: false,
+            size: None,
+            mtime_ns: None,
+            hash: None,
+        }
+    }
+}
+
 impl Database {
     /// Every file full local sync tracks, except queued uploads, which have
     /// their own worker.
@@ -55,6 +109,32 @@ impl Database {
         .await
     }
 
+    /// Every file and folder full local sync tracks (excluding placeholders,
+    /// unsent `_local_*` rows, and queued uploads).
+    pub async fn tracked_items(&self) -> Result<Vec<TrackedItem>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT i.local_path, i.is_folder, i.quick_xor_hash IS NOT NULL, f.size, f.mtime_ns
+                 FROM items i LEFT JOIN local_files f ON f.item_id = i.id
+                 WHERE i.is_placeholder = 0
+                   AND i.id NOT LIKE '_local_%'
+                   AND NOT EXISTS (SELECT 1 FROM upload_queue WHERE item_id = i.id)",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let size: Option<i64> = row.get(3)?;
+                let mtime: Option<i64> = row.get(4)?;
+                Ok(TrackedItem {
+                    path: PathBuf::from(row.get::<_, String>(0)?),
+                    is_folder: row.get::<_, i64>(1)? != 0,
+                    recorded: size.zip(mtime).map(|(s, m)| (s.max(0) as u64, m)),
+                    has_remote_hash: row.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     pub(super) fn migrate_v5(conn: &Connection) -> Result<()> {
         // No foreign key: `items` rows are rewritten and moved by several
         // paths, so the trigger is what ties this table's lifetime to its row.
@@ -72,6 +152,132 @@ impl Database {
              END;",
         )?;
         Ok(())
+    }
+
+    pub(super) fn migrate_v6(conn: &Connection) -> Result<()> {
+        // `local_sync_root` pairs the database with a marker file inside
+        // sync_dir so an unmounted or replaced disk cannot look like offline
+        // deletions. `kept_local` records files/folders intentionally left on
+        // disk after a remote deletion or move; triggers clear an entry once
+        // the path becomes tracked again.
+        conn.execute_batch(
+            "CREATE TABLE local_sync_root (
+                 id       INTEGER PRIMARY KEY CHECK (id = 1),
+                 sync_dir TEXT NOT NULL,
+                 token    TEXT NOT NULL
+             );
+             CREATE TABLE kept_local (
+                 local_path TEXT PRIMARY KEY,
+                 is_folder  INTEGER NOT NULL,
+                 size       INTEGER,
+                 mtime_ns   INTEGER,
+                 hash       TEXT
+             );
+             CREATE TRIGGER items_insert_clear_kept AFTER INSERT ON items
+             BEGIN
+                 DELETE FROM kept_local WHERE local_path = NEW.local_path;
+             END;
+             CREATE TRIGGER items_update_clear_kept AFTER UPDATE OF local_path ON items
+             BEGIN
+                 DELETE FROM kept_local WHERE local_path = NEW.local_path;
+             END;",
+        )?;
+        Ok(())
+    }
+
+    pub async fn local_sync_root(&self) -> Result<Option<(PathBuf, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare_cached("SELECT sync_dir, token FROM local_sync_root WHERE id = 1")?;
+            let mut rows = stmt.query([])?;
+            match rows.next()? {
+                Some(row) => Ok(Some((
+                    PathBuf::from(row.get::<_, String>(0)?),
+                    row.get::<_, String>(1)?,
+                ))),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    pub async fn set_local_sync_root(&self, sync_dir: &Path, token: &str) -> Result<()> {
+        let sync_dir = sync_dir.to_string_lossy().into_owned();
+        let token = token.to_owned();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO local_sync_root (id, sync_dir, token)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET
+                     sync_dir = excluded.sync_dir,
+                     token    = excluded.token",
+                params![sync_dir, token],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn record_kept_local(&self, kept: &KeptLocal) -> Result<()> {
+        let kept = kept.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO kept_local (local_path, is_folder, size, mtime_ns, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(local_path) DO UPDATE SET
+                     is_folder = excluded.is_folder,
+                     size      = excluded.size,
+                     mtime_ns  = excluded.mtime_ns,
+                     hash      = excluded.hash",
+                params![
+                    kept.path.to_string_lossy().into_owned(),
+                    kept.is_folder as i64,
+                    kept.size.map(|s| s as i64),
+                    kept.mtime_ns,
+                    kept.hash
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn all_kept_local(&self) -> Result<Vec<KeptLocal>> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT local_path, is_folder, size, mtime_ns, hash FROM kept_local")?;
+            let rows = stmt.query_map([], |row| {
+                let size: Option<i64> = row.get(2)?;
+                Ok(KeptLocal {
+                    path: PathBuf::from(row.get::<_, String>(0)?),
+                    is_folder: row.get::<_, i64>(1)? != 0,
+                    size: size.map(|s| s.max(0) as u64),
+                    mtime_ns: row.get(3)?,
+                    hash: row.get(4)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn delete_kept_local(&self, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let paths = paths.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare("DELETE FROM kept_local WHERE local_path = ?1")?;
+                for path in paths {
+                    stmt.execute([path.to_string_lossy().into_owned()])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn local_file(&self, id: &str) -> Result<Option<LocalFile>> {

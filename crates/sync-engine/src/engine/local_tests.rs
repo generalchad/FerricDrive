@@ -695,7 +695,7 @@ async fn throttling_holds_the_whole_pass_without_costing_attempts() {
 }
 
 #[tokio::test]
-async fn an_edit_made_while_stopped_is_found_but_nothing_else_is_guessed() {
+async fn upgrading_without_a_marker_syncs_edits_and_new_files_but_skips_deletes_once() {
     let temp = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
     let sync = full_sync_engine(temp.path(), &server.uri());
@@ -714,17 +714,33 @@ async fn an_edit_made_while_stopped_is_found_but_nothing_else_is_guessed() {
     drop(sync);
 
     fs::write(&doc, b"edited offline").unwrap();
-    fs::remove_file(gone).unwrap();
+    fs::remove_file(&gone).unwrap();
     let restarted = Arc::new(full_sync_engine(temp.path(), &server.uri()));
-    fs::write(restarted.config.sync_dir.join("untracked"), b"kept").unwrap();
+    fs::write(restarted.config.sync_dir.join("new.txt"), b"created").unwrap();
     server.reset().await;
     accept_changes(&server).await;
     let task = tokio::spawn(Arc::clone(&restarted).local_watcher_loop());
 
     received(&server, &format!("PUT {DOC_CONTENT}")).await;
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    received(&server, "PUT /me/drive/items/root:/new.txt:/content").await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
     task.abort();
-    assert_eq!(mutations(&server).await, [format!("PUT {DOC_CONTENT}")]);
+    let mut sent = mutations(&server).await;
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            format!("PUT {DOC_CONTENT}"),
+            "PUT /me/drive/items/root:/new.txt:/content".into(),
+        ]
+    );
+    assert!(restarted.db.local_sync_root().await.unwrap().is_some());
+    assert!(restarted
+        .config
+        .sync_dir
+        .join(".ferricdrive-sync")
+        .is_file());
+    assert!(restarted.db.get_item_by_id("gone").await.unwrap().is_some());
 }
 
 #[tokio::test]

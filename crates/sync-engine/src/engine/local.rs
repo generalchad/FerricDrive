@@ -2,17 +2,23 @@
 
 use super::local_changes::PASS_RETRY;
 use super::local_content::{current_size_and_mtime, observe, Observed};
+use super::local_scan::ScanOutcome;
 use super::*;
 use crate::db::LocalFile;
 
 impl SyncEngine {
     pub(super) async fn local_watcher_loop(self: Arc<Self>) -> anyhow::Result<()> {
         let sync_dir = self.config.sync_dir.clone();
-        tokio::fs::create_dir_all(&sync_dir).await?;
+        // Do not recreate an unmounted sync directory that already has a
+        // recorded root marker: that would hide the outage as an empty folder.
+        if self.db.local_sync_root().await?.is_none() {
+            tokio::fs::create_dir_all(&sync_dir).await?;
+        }
 
         let mut watcher = LocalWatcher::new(&sync_dir)?;
         let mut changes = LocalChanges::default();
-        // Edits made while nothing was watching. The watch is already up, so
+        let mut root_unavailable = false;
+        // Changes made while nothing was watching. The watch is already up, so
         // there is no gap between the two.
         let mut scan_at = Some(Instant::now());
 
@@ -31,7 +37,7 @@ impl SyncEngine {
                         // Also while paused: resuming must find these changes.
                         changes.feed(&event, now);
                         if event.need_rescan() {
-                            warn!("Local change notifications were lost — checking tracked files");
+                            warn!("Local change notifications were lost — checking sync directory");
                             scan_at = Some(now);
                             changes.forget_moved_out();
                         }
@@ -48,10 +54,27 @@ impl SyncEngine {
             }
             let now = Instant::now();
             if scan_at.is_some_and(|at| at <= now) {
-                scan_at = match self.queue_unsent_edits(&mut changes, None, now).await {
-                    Ok(()) => None,
+                scan_at = match self.scan_local_changes(&mut changes, now).await {
+                    Ok(ScanOutcome::Done) => {
+                        if root_unavailable {
+                            info!("Sync directory is available again");
+                            root_unavailable = false;
+                            watcher = LocalWatcher::new(&sync_dir)?;
+                        }
+                        None
+                    }
+                    Ok(ScanOutcome::RootUnavailable) => {
+                        if !root_unavailable {
+                            warn!("Sync directory marker is missing — pausing offline sync");
+                            let _ = self.event_tx.send(SyncEvent::Error(
+                                "Sync directory marker is missing — offline uploads and deletions are paused until the sync directory is mounted".into(),
+                            ));
+                            root_unavailable = true;
+                        }
+                        Some(now + PASS_RETRY)
+                    }
                     Err(e) => {
-                        warn!("Could not check for unsent edits: {e}");
+                        warn!("Could not check the sync directory: {e}");
                         Some(now + PASS_RETRY)
                     }
                 };

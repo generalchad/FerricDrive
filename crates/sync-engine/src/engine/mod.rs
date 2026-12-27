@@ -40,6 +40,9 @@ mod local_moves_tests;
 #[cfg(test)]
 mod local_rename_tests;
 mod local_renames;
+mod local_scan;
+#[cfg(test)]
+mod local_scan_tests;
 #[cfg(test)]
 mod local_tests;
 mod pin;

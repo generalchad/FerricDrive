@@ -111,20 +111,6 @@ counts before and after repeated directory walks, edits, reconnect and
 restart. Check that the backlog drains, inode counts settle after forget,
 and protected cache contents survive. Investigate sustained growth.
 
-## S. Full local sync
-
-[CONTEXT](CONTEXT.md#full-local-sync) describes the current rules.
-
-### S2. Notice files created or deleted while the daemon was stopped
-
-The startup check only covers edits to tracked files. A missing file may be
-deleted or on an unmounted disk, and an untracked one may be new or kept after
-OneDrive deleted it. Persist enough state to tell these apart, such as a marker
-for kept files, before sending either.
-
-**Done when** both cases survive a restart without restoring a remote deletion
-or deleting remote content because of a missing disk.
-
 ## O. Ongoing acceptance
 
 Run `cargo test -p sync-engine reliability_tests` for the M6 synthetic workload.
@@ -139,7 +125,9 @@ Compare the exported copy privately before resuming.
   ETag and a folder create under an existing name are refused as in the mocks,
   and that a move with an outdated ETag or onto a taken name is too. Move a file
   and a folder to the desktop trash, check the OneDrive recycle bin, then
-  restore them from the trash.
+  restore them from the trash. Test creating, deleting, and renaming files
+  while the daemon is stopped, unmounting the sync disk before startup, and
+  restarting after keeping a modified file deleted on OneDrive.
 - Verify Dolphin overlays and service menus on supported KDE releases.
 
 These require human/operator confirmation; automated tests are necessary but

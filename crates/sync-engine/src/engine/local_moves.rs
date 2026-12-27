@@ -7,10 +7,15 @@
 //! replay of the same delta recognises and finishes.
 
 use super::{
-    local_content::{exists, observe, rename_noreplace, rename_noreplace_blocking, Observed},
+    local_content::{
+        exists, kept_from_observed, observe, rename_noreplace, rename_noreplace_blocking, Observed,
+    },
     SyncEngine,
 };
-use crate::{db::DbItem, state::SyncState};
+use crate::{
+    db::{DbItem, KeptLocal},
+    state::SyncState,
+};
 use graph_client::DriveItem;
 use std::{
     os::unix::fs::MetadataExt,
@@ -128,7 +133,8 @@ impl SyncEngine {
     /// anything else as an untracked file and say so.
     pub(super) async fn retire_old_copy(&self, old: Option<&OldCopy>) {
         let Some(old) = old else { return };
-        let clean = match observe(&old.path).await {
+        let observed = observe(&old.path).await;
+        let clean = match &observed {
             Observed::Missing => return,
             Observed::File(local) => old.base.as_deref() == Some(local.hash.as_str()),
             Observed::Unknown => false,
@@ -139,6 +145,13 @@ impl SyncEngine {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
                 Err(e) => warn!("Could not remove a moved file's old copy: {}", e.kind()),
             }
+        }
+        if let Err(e) = self
+            .db
+            .record_kept_local(&kept_from_observed(&old.path, &observed))
+            .await
+        {
+            warn!("Could not record a kept file: {e}");
         }
         self.announce(&old.path, SyncState::LocalOnly);
     }
@@ -290,8 +303,20 @@ impl SyncEngine {
         if !renamed_whole && !same_dir {
             for below in self.db.items_below(&old).await? {
                 if self.stays_behind(&below, &old, new, &moved).await? {
+                    if exists(&below.local_path).await {
+                        let kept = if below.is_folder {
+                            KeptLocal::folder(&below.local_path)
+                        } else {
+                            let observed = observe(&below.local_path).await;
+                            kept_from_observed(&below.local_path, &observed)
+                        };
+                        self.db.record_kept_local(&kept).await?;
+                    }
                     forget.push(below.id);
                 }
+            }
+            if exists(&old).await {
+                self.db.record_kept_local(&KeptLocal::folder(&old)).await?;
             }
         }
         // Rows last. A crash before this replays as "old absent, new present".

@@ -16,7 +16,7 @@ use super::{
     PathExt, SyncEngine,
 };
 use crate::{
-    db::{DbItem, LocalFile},
+    db::{DbItem, KeptLocal, LocalFile},
     quickxor::QuickXorHash,
     state::{SyncEvent, SyncState},
 };
@@ -44,11 +44,18 @@ pub(super) enum Observed {
 
 type Stamp = (u64, i64, u64, u64);
 
+pub(super) fn kept_from_observed(path: &Path, observed: &Observed) -> KeptLocal {
+    match observed {
+        Observed::File(file) => KeptLocal::file(path, file),
+        Observed::Missing | Observed::Unknown => KeptLocal::unknown(path),
+    }
+}
+
 fn stamp(meta: &std::fs::Metadata) -> Stamp {
     (meta.len(), mtime_ns(meta), meta.dev(), meta.ino())
 }
 
-fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
+pub(super) fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
     meta.mtime()
         .saturating_mul(1_000_000_000)
         .saturating_add(meta.mtime_nsec())
@@ -501,13 +508,15 @@ impl SyncEngine {
     async fn remove_file_if_clean(&self, row: &DbItem) -> anyhow::Result<bool> {
         let lock = self.item_lock(&row.id);
         let _guard = lock.lock().await;
-        let kept = if row.is_placeholder {
+        let (kept, observed) = if row.is_placeholder {
             // No local bytes are expected for a placeholder, so any file here
             // is not ours to remove.
-            exists(&row.local_path).await
+            let observed = observe(&row.local_path).await;
+            (!matches!(observed, Observed::Missing), observed)
         } else {
             let base = self.base_hash(row).await?;
-            match observe(&row.local_path).await {
+            let observed = observe(&row.local_path).await;
+            let kept = match &observed {
                 Observed::Missing => false,
                 Observed::File(local) if base.as_deref() == Some(local.hash.as_str()) => {
                     match tokio::fs::remove_file(&row.local_path).await {
@@ -520,8 +529,14 @@ impl SyncEngine {
                     }
                 }
                 _ => true,
-            }
+            };
+            (kept, observed)
         };
+        if kept {
+            self.db
+                .record_kept_local(&kept_from_observed(&row.local_path, &observed))
+                .await?;
+        }
         discard_staging(&row.local_path, &row.id).await;
         Ok(kept)
     }
@@ -555,7 +570,10 @@ impl SyncEngine {
             match tokio::fs::remove_dir(dir).await {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => debug!("Kept a folder: {}", e.kind()),
+                Err(e) => {
+                    debug!("Kept a folder: {}", e.kind());
+                    self.db.record_kept_local(&KeptLocal::folder(dir)).await?;
+                }
             }
         }
 
