@@ -12,6 +12,50 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   sign-in. First-run setup explains device-code sign-in and how to choose
   a tenant for personal and work or school accounts.
 
+- Full local sync uploads files that are edited in place. Such edits could be
+  missed entirely before.
+
+- Full local sync keeps local changes that could not be sent at once. Changes
+  made while paused go out on resume, failed ones are retried, and files edited,
+  created, renamed, or deleted while FerricDrive was not running are synced at
+  the next start. A hidden `.ferricdrive-sync` marker prevents an unmounted
+  disk from looking like deletions, and files kept after a remote deletion are
+  not re-uploaded unless you edit them again.
+
+- Full local sync no longer sends files and folders back right after
+  downloading them, which could create duplicate folders on OneDrive. Folders
+  moved into the sync directory are uploaded with their contents, and a new
+  file no longer replaces one of the same name on OneDrive that had not been
+  synced yet.
+
+- Full local sync no longer deletes a file from OneDrive when an app saves it
+  by deleting and recreating it. Deleting a file or folder locally now leaves
+  anything on OneDrive that is newer or was never synced to this device, and
+  brings it back.
+
+- Full local sync sends local renames and moves as moves. The item keeps its
+  sharing links and version history, instead of being uploaded again while the
+  old one stayed on OneDrive.
+
+- Moving a file or folder out of the sync directory in full local sync, for
+  example to the desktop trash, now deletes it from OneDrive. It used to stay
+  there and come back later. A version on OneDrive that is newer than yours is
+  kept. To keep a file on both sides, copy it out instead of moving it.
+
+- Full local sync follows renames and moves made on OneDrive: the local file
+  or folder moves with them instead of leaving the old copy behind. Anything
+  already at the new name is kept, and edited files stay untouched.
+
+- `chmod` on a file that is still uploading no longer gets lost when the
+  upload finishes at the same moment.
+
+- Full local sync no longer overwrites or deletes local changes OneDrive has
+  not received. A changed file is replaced only if it is still the version
+  that was downloaded or uploaded; otherwise your copy is kept as a
+  `_conflict_` file. A file deleted on OneDrive is removed only if it is
+  unchanged, and a deleted folder keeps any new or edited files. Downloads are
+  checked before they replace anything.
+
 - Graph throttling now honors `Retry-After` delays within a bounded wait and
   finite retry budget. Upload retries, saved upload sessions, and delta polling
   preserve local edits and resume without restarting transfers when OneDrive

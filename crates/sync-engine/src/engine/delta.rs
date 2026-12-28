@@ -28,6 +28,7 @@ impl SyncEngine {
 
     pub(super) async fn run_delta_sync(&self) -> anyhow::Result<()> {
         self.delta_polls.fetch_add(1, Ordering::Relaxed);
+        self.relist.store(false, Ordering::Relaxed);
         info!("Delta sync: fetching drive root");
         let root = self.graph.get_drive_root().await?;
         let folder_id = root.id.clone();
@@ -86,7 +87,14 @@ impl SyncEngine {
             self.reconcile_deleted_items(&seen_ids).await?;
         }
 
-        if let Some(link) = response.delta_link {
+        // A pass that could not apply a folder move cleanly asks for a full
+        // listing instead of trusting its own cursor. A full pass never asks
+        // again, so this cannot loop.
+        let relist = self.relist.swap(false, Ordering::Relaxed);
+        if relist && !was_full_sync {
+            info!("Delta sync: folder layout needs a full listing — dropping the cursor");
+            self.db.clear_delta_link(&folder_id).await?;
+        } else if let Some(link) = response.delta_link {
             self.db.set_delta_link(&folder_id, &link).await?;
         }
 
@@ -129,6 +137,12 @@ impl SyncEngine {
         };
 
         let protected = self.db.queued_upload_ids().await?;
+        if !self.config.on_demand {
+            // Graph reports a renamed folder, never its children. Move the
+            // folders that changed first, so a new folder that takes an old
+            // name cannot evict the row of the one that just left it.
+            self.follow_folder_moves_first(&changes, &protected).await?;
+        }
         let mut outside = std::collections::HashSet::new();
         for item in changes {
             seen_ids.insert(item.id.clone());
@@ -142,8 +156,7 @@ impl SyncEngine {
                     .await?;
                 if let Some(db_item) = self.db.get_item_by_id(&item.id).await? {
                     if self.is_selected(&db_item.local_path) {
-                        self.remove_local(&db_item.local_path, db_item.is_folder)
-                            .await?;
+                        self.remove_local(&db_item).await?;
                         self.db.delete_item(&item.id).await?;
                     }
                 }
@@ -213,6 +226,24 @@ impl SyncEngine {
         }
 
         self.db.upsert_items_batch(db_batch).await?;
+        // Only now: a later entry in this delta can move an item back in. What
+        // moved out follows the remote-delete rule, so clean local copies do
+        // not linger as untracked files that would be uploaded again.
+        // These items still exist on OneDrive, so the watcher must not see their
+        // local copies gone while the rows are still here.
+        let _layout = self.local_layout.lock().await;
+        if !self.config.on_demand {
+            for id in &outside {
+                if protected.contains(id) {
+                    continue;
+                }
+                if let Some(row) = self.db.get_item_by_id(id).await? {
+                    if self.is_selected(&row.local_path) {
+                        self.remove_local(&row).await?;
+                    }
+                }
+            }
+        }
         self.db.forget_unselected(outside).await?;
         Ok(seen_ids)
     }
@@ -241,11 +272,17 @@ impl SyncEngine {
             // In on_demand mode the FUSE fs is mounted at sync_dir — don't write
             // through it. Just record the folder in the DB; FUSE will serve it.
             if !self.config.on_demand {
+                self.follow_folder_move(item, &local_path).await?;
+                self.note_folder_eviction(&item.id, &local_path).await?;
+            }
+            let db_item = self.drive_item_to_db(item, &local_path, false);
+            // The row comes first: the local watcher must never see the
+            // directory without it, or it would send the folder back.
+            self.db.upsert_item(&db_item).await?;
+            if !self.config.on_demand {
                 info!("Creating directory: {:?}", local_path);
                 tokio::fs::create_dir_all(&local_path).await?;
             }
-            let db_item = self.drive_item_to_db(item, &local_path, false);
-            self.db.upsert_item(&db_item).await?;
             if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
                 path: local_path,
                 state: SyncState::Synced,
@@ -253,37 +290,6 @@ impl SyncEngine {
                 warn!("Failed to send ItemStateChanged event: {e}");
             }
             return Ok(());
-        }
-
-        // Check for conflict: local file modified more recently than remote.
-        // Skip in on_demand mode — local_path is a FUSE path.
-        if !self.config.on_demand && local_path.exists() {
-            // If the etag matches what we have in the DB the remote hasn't changed
-            // since our last sync — no conflict possible, skip the check entirely.
-            let existing = self.db.get_item_by_id(&item.id).await?;
-            let etag_unchanged = existing
-                .as_ref()
-                .and_then(|e| e.etag.as_deref())
-                .zip(item.e_tag.as_deref())
-                .map(|(db_etag, remote_etag)| db_etag == remote_etag)
-                .unwrap_or(false);
-
-            if !etag_unchanged {
-                let local_meta = tokio::fs::metadata(&local_path).await?;
-                let local_mtime = local_meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs());
-                let remote_mtime = item.last_modified_date_time.map(|d| d.timestamp() as u64);
-
-                if let (Some(lm), Some(rm)) = (local_mtime, remote_mtime) {
-                    if lm > rm && existing.is_some() {
-                        self.reconcile_conflict(&local_path, item).await?;
-                        return Ok(());
-                    }
-                }
-            }
         }
 
         if self.config.on_demand {
@@ -323,165 +329,15 @@ impl SyncEngine {
                 }
             }
         } else {
-            // Skip download if the file already exists locally and the remote
-            // etag hasn't changed since we last synced it.
-            let existing = self.db.get_item_by_id(&item.id).await?;
-            let etag_unchanged = existing
-                .as_ref()
-                .and_then(|e| e.etag.as_deref())
-                .zip(item.e_tag.as_deref())
-                .map(|(db_etag, remote_etag)| db_etag == remote_etag)
-                .unwrap_or(false);
-
-            if etag_unchanged && local_path.exists() {
-                // File is up to date — just ensure DB reflects current state.
-                let db_item = self.drive_item_to_db(item, &local_path, false);
-                self.db.upsert_item(&db_item).await?;
-            } else {
-                self.download_item(item, &local_path).await?;
-            }
+            self.sync_local_file(item, &local_path).await?;
         }
 
-        Ok(())
-    }
-
-    /// Download a remote item to local disk and update the database.
-    /// Holds a per-item lock to prevent concurrent downloads of the same file.
-    pub async fn download_item(&self, item: &DriveItem, local_path: &Path) -> anyhow::Result<()> {
-        let lock = self.item_lock(&item.id);
-        let _guard = lock.lock().await;
-
-        Self::check_disk_space(local_path)?;
-
-        if let Err(e) = self.db.set_sync_state(&item.id, &SyncState::Syncing).await {
-            warn!("Failed to set Syncing state for {}: {e}", item.id);
-        }
-        if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
-            path: local_path.to_path_buf(),
-            state: SyncState::Syncing,
-        }) {
-            warn!("Failed to send ItemStateChanged event: {e}");
-        }
-
-        if let Err(e) = self
-            .graph
-            .download_file_resumable(&item.id, local_path, item.e_tag.as_deref())
-            .await
-        {
-            // Reset the Syncing state so the item isn't stuck as "Syncing" forever.
-            if let Err(e2) = self
-                .db
-                .set_sync_state(&item.id, &SyncState::Error(e.to_string()))
-                .await
-            {
-                warn!("Failed to set Error state for {}: {e2}", item.id);
-            }
-            return Err(e.into());
-        }
-
-        // Integrity check against the server-reported QuickXorHash.
-        if let Some(expected) = item.quick_xor_hash() {
-            let expected = expected.to_string();
-            let path = local_path.to_path_buf();
-            match tokio::task::spawn_blocking(move || {
-                crate::quickxor::QuickXorHash::hash_file(&path)
-            })
-            .await
-            {
-                Ok(Ok(actual)) if actual != expected => {
-                    let msg = format!("QuickXorHash mismatch for {local_path:?}: server={expected} local={actual}");
-                    error!("{msg}");
-                    // Reset syncing state to Error
-                    if let Err(e2) = self
-                        .db
-                        .set_sync_state(&item.id, &SyncState::Error(msg.clone()))
-                        .await
-                    {
-                        warn!("Failed to set Error state for {}: {e2}", item.id);
-                    }
-                    return Err(anyhow::anyhow!("{msg}"));
-                }
-                Ok(Ok(_)) => debug!("QuickXorHash verified for {:?}", local_path),
-                Ok(Err(e)) => warn!("QuickXorHash read failed for {:?}: {e}", local_path),
-                Err(e) => warn!("QuickXorHash task failed for {:?}: {e}", local_path),
-            }
-        }
-
-        let db_item = self.drive_item_to_db(item, local_path, false);
-        self.db.upsert_item(&db_item).await?;
-
-        if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
-            path: local_path.to_path_buf(),
-            state: SyncState::Synced,
-        }) {
-            warn!("Failed to send ItemStateChanged event: {e}");
-        }
-        info!("Downloaded {:?}", local_path);
-        Ok(())
-    }
-
-    /// Handle a conflict: rename local with timestamp, then download remote.
-    pub async fn reconcile_conflict(
-        &self,
-        local_path: &Path,
-        remote: &DriveItem,
-    ) -> anyhow::Result<()> {
-        let stem = local_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("conflict");
-        let ext = local_path.file_extension_str().unwrap_or_default();
-        let ts = Utc::now().format("%Y%m%d_%H%M%S");
-        let conflict_name = if ext.is_empty() {
-            format!("{stem}_conflict_{ts}")
-        } else {
-            format!("{stem}_conflict_{ts}.{ext}")
-        };
-        let conflict_path = local_path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(&conflict_name);
-
-        warn!(
-            "Conflict for {:?} — renaming local to {:?}",
-            local_path, conflict_path
-        );
-        tokio::fs::rename(local_path, &conflict_path).await?;
-
-        // Announce the conflict before downloading. Silently setting a copy of
-        // the user's work aside under a different name is exactly the kind of
-        // thing they need to be told about.
-        let _ = self.event_tx.send(SyncEvent::ItemStateChanged {
-            path: conflict_path.clone(),
-            state: SyncState::Conflict,
-        });
-
-        // Download the remote version
-        self.download_item(remote, local_path).await?;
-        Ok(())
-    }
-
-    async fn remove_local(&self, path: &Path, is_folder: bool) -> anyhow::Result<()> {
-        // In on_demand mode the path is inside the FUSE mount — accessing it from
-        // within the daemon causes a recursive FUSE deadlock. The FUSE filesystem
-        // reflects DB state, so removing from the DB is sufficient; the entry will
-        // vanish from the mount automatically. Only touch the real FS in normal mode.
-        if self.config.on_demand {
-            return Ok(());
-        }
-        if path.exists() {
-            if is_folder {
-                tokio::fs::remove_dir_all(path).await?;
-            } else {
-                tokio::fs::remove_file(path).await?;
-            }
-        }
         Ok(())
     }
 
     /// After a full delta sync, find items in our DB that were absent from the
     /// delta response — they were deleted from OneDrive.
-    async fn reconcile_deleted_items(
+    pub(super) async fn reconcile_deleted_items(
         &self,
         seen_ids: &std::collections::HashSet<String>,
     ) -> anyhow::Result<()> {
@@ -500,10 +356,11 @@ impl SyncEngine {
             if db_item.id.starts_with("_local_") {
                 continue;
             }
-            if !db_item.is_placeholder {
-                self.remove_local(&db_item.local_path, db_item.is_folder)
-                    .await?;
+            // A folder removed earlier in this pass already dropped its rows.
+            if self.db.get_item_by_id(&db_item.id).await?.is_none() {
+                continue;
             }
+            self.remove_local(&db_item).await?;
             self.db.delete_item(&db_item.id).await?;
         }
         Ok(())

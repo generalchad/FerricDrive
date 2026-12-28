@@ -871,11 +871,39 @@ impl GraphClient {
     // ── Folder / item operations ───────────────────────────────────────────────
 
     pub async fn create_folder(&self, parent_id: &str, name: &str) -> GraphResult<DriveItem> {
+        self.post_folder(parent_id, name, "rename").await
+    }
+
+    /// Create a folder, or return the one that already has this name. OneDrive
+    /// compares names without case. A file of that name is a conflict.
+    pub async fn create_folder_if_absent(
+        &self,
+        parent_id: &str,
+        name: &str,
+    ) -> GraphResult<DriveItem> {
+        match self.post_folder(parent_id, name, "fail").await {
+            Err(GraphError::Api { status: 409, .. }) => {}
+            result => return result,
+        }
+        let wanted = name.to_lowercase();
+        self.list_children(parent_id)
+            .await?
+            .into_iter()
+            .find(|item| item.is_folder() && item.name.to_lowercase() == wanted)
+            .ok_or(GraphError::Conflict)
+    }
+
+    async fn post_folder(
+        &self,
+        parent_id: &str,
+        name: &str,
+        conflict_behavior: &str,
+    ) -> GraphResult<DriveItem> {
         let url = format!("{}/me/drive/items/{parent_id}/children", self.base_url);
         let body = CreateFolderRequest {
             name: name.to_string(),
             folder: serde_json::json!({}),
-            conflict_behavior: "rename".into(),
+            conflict_behavior: conflict_behavior.into(),
         };
 
         let resp = self
@@ -892,29 +920,35 @@ impl GraphClient {
             })
             .await?;
         let item: DriveItem = resp.json().await?;
-        info!("Created folder '{name}' id={}", item.id);
+        info!("Created folder id={}", item.id);
         Ok(item)
     }
 
     pub async fn delete_item(&self, item_id: &str) -> GraphResult<()> {
+        self.delete_item_if_match(item_id, None).await
+    }
+
+    /// Delete, optionally only if the item still has `if_match` as its ETag.
+    /// A newer revision answers 412, reported as [`GraphError::Conflict`], and
+    /// stays on OneDrive.
+    pub async fn delete_item_if_match(
+        &self,
+        item_id: &str,
+        if_match: Option<&str>,
+    ) -> GraphResult<()> {
         let url = format!("{}/me/drive/items/{item_id}", self.base_url);
-        let resp = self
-            .request_with_retry(|| async {
-                let token = self.bearer().await?;
-                let resp = self.http.delete(&url).bearer_auth(&token).send().await?;
-                Ok(resp)
-            })
-            .await?;
-        // 204 = success for delete
-        if resp.status().as_u16() == 204 || resp.status().is_success() {
-            info!("Deleted item {item_id}");
-            return Ok(());
-        }
-        // request_with_retry already checked for errors, but handle edge cases
-        Err(GraphError::Api {
-            status: resp.status().as_u16(),
-            message: resp.status().canonical_reason().unwrap_or("unknown").into(),
+        // Anything but a success status is already an error here.
+        self.request_with_retry(|| async {
+            let token = self.bearer().await?;
+            let mut req = self.http.delete(&url).bearer_auth(&token);
+            if let Some(etag) = if_match {
+                req = req.header("If-Match", etag);
+            }
+            Ok(req.send().await?)
         })
+        .await?;
+        info!("Deleted item {item_id}");
+        Ok(())
     }
 
     pub async fn move_item(
@@ -924,6 +958,36 @@ impl GraphClient {
         new_name: &str,
     ) -> GraphResult<DriveItem> {
         let url = format!("{}/me/drive/items/{item_id}", self.base_url);
+        self.send_move(&url, item_id, new_parent_id, new_name, None)
+            .await
+    }
+
+    /// Move or rename only if the item still has `if_match` as its ETag, and
+    /// never onto a name that is taken. A newer revision is reported as
+    /// [`GraphError::Conflict`], a taken name as a 409.
+    pub async fn move_item_if_match(
+        &self,
+        item_id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: &str,
+    ) -> GraphResult<DriveItem> {
+        let url = format!(
+            "{}/me/drive/items/{item_id}?@microsoft.graph.conflictBehavior=fail",
+            self.base_url
+        );
+        self.send_move(&url, item_id, new_parent_id, new_name, Some(if_match))
+            .await
+    }
+
+    async fn send_move(
+        &self,
+        url: &str,
+        item_id: &str,
+        new_parent_id: &str,
+        new_name: &str,
+        if_match: Option<&str>,
+    ) -> GraphResult<DriveItem> {
         let body = MoveItemRequest {
             parent_reference: MoveParentReference {
                 id: new_parent_id.to_string(),
@@ -934,14 +998,11 @@ impl GraphClient {
         let resp = self
             .request_with_retry(|| async {
                 let token = self.bearer().await?;
-                let resp = self
-                    .http
-                    .patch(&url)
-                    .bearer_auth(&token)
-                    .json(&body)
-                    .send()
-                    .await?;
-                Ok(resp)
+                let mut req = self.http.patch(url).bearer_auth(&token).json(&body);
+                if let Some(etag) = if_match {
+                    req = req.header("If-Match", etag);
+                }
+                Ok(req.send().await?)
             })
             .await?;
         let item: DriveItem = resp.json().await?;
@@ -1280,6 +1341,84 @@ mod http_tests {
         let client = test_client(&server.uri(), dir.path());
         let err = client.get_drive_root().await.unwrap_err();
         assert!(matches!(err, GraphError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn a_conditional_delete_sends_its_revision_and_reports_a_newer_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/me/drive/items/item"))
+            .and(header("If-Match", "e1"))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = test_client(&server.uri(), dir.path());
+
+        let err = client
+            .delete_item_if_match("item", Some("e1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GraphError::Conflict));
+    }
+
+    #[tokio::test]
+    async fn a_conditional_move_sends_its_revision_and_never_takes_a_used_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/me/drive/items/item"))
+            .and(header("If-Match", "e1"))
+            .and(wiremock::matchers::query_param(
+                "@microsoft.graph.conflictBehavior",
+                "fail",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "parentReference": {"id": "parent"}, "name": "new",
+            })))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = test_client(&server.uri(), dir.path());
+
+        let err = client
+            .move_item_if_match("item", "parent", "new", "e1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GraphError::Conflict));
+    }
+
+    #[tokio::test]
+    async fn an_existing_folder_is_returned_instead_of_a_renamed_copy() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/me/drive/items/root/children"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "@microsoft.graph.conflictBehavior": "fail"
+            })))
+            .respond_with(ResponseTemplate::new(409))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me/drive/items/root/children"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": [
+                    {"id": "file", "name": "Taken", "file": {}},
+                    {"id": "folder", "name": "Photos", "folder": {"childCount": 1}},
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri(), dir.path());
+
+        let found = client.create_folder_if_absent("root", "photos").await;
+        assert_eq!(found.unwrap().id, "folder");
+        let taken = client.create_folder_if_absent("root", "taken").await;
+        assert!(matches!(taken, Err(GraphError::Conflict)));
     }
 
     #[tokio::test]

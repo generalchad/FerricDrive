@@ -120,7 +120,9 @@ authentication preference.
 
 `Database` opens SQLite in WAL mode. Its persistent tables cover items, delta
 links, selective-sync exclusions, upload retries and sessions, local POSIX
-modes, and local-only symlinks. A process should never edit the database
+modes, local-only symlinks, the local file fingerprints of full local sync
+(`local_files`), the sync-root marker (`local_sync_root`), and locally kept
+paths (`kept_local`). A process should never edit the database
 directly while the daemon is running.
 
 On open, SQLite’s `user_version` selects ordered migrations. Empty and
@@ -128,6 +130,29 @@ unversioned databases start at zero. Schema changes and version updates
 commit together. On failure, keep the database, WAL and cache intact, correct
 the reported problem and restart to retry. If the database is newer than the
 binary, use a compatible build. Never reset the version to force a downgrade.
+
+`local_files` (schema version 5) records, per item, the size, mtime and
+QuickXorHash of the local bytes full local sync last sent or received. A
+trigger on `items` removes the record with its row, so every deletion path
+stays correct. `verified` is 1 when Graph is known to hold exactly those bytes,
+and 0 when they were sent but Graph reported different content (some accounts
+rewrite Office files on upload). Only verified records count as recoverable.
+The table is additive: version 4 data is untouched, and a missing record is
+safe, since decisions then fall back to the hash Graph reported.
+
+Schema version 6 adds two additive tables for full local sync across restarts.
+`local_sync_root` pairs the database with a hidden `.ferricdrive-sync` marker
+file inside `sync_dir` (random hex token, ignored by the watcher) so an
+unmounted or replaced disk cannot look like offline deletions. `kept_local`
+records files and folders intentionally left on disk when their `items` row
+was removed or moved away (for example, a modified file kept after a remote
+deletion or a leftover old copy after a remote move), together with the last
+observed size, mtime and QuickXorHash for regular files. Triggers on `items`
+clear a `kept_local` entry as soon as that path becomes tracked again.
+If `.ferricdrive-sync` is missing or mismatched while `local_sync_root` is
+set, full local sync pauses offline scans and deletes until the original sync
+directory returns rather than deleting remote content or overwriting the
+marker.
 
 `SyncState` is the cross-layer state vocabulary: synced, syncing, error,
 local-only, cloud-only, conflict, pinned, and partial. The FUSE xattr maps
@@ -178,7 +203,9 @@ only up to the host's capacity. Both sync modes prune idle transfer locks
 during cleanup. See the [recovery guide](TOOLS.md#8-recovering-sync-state-and-sign-in).
 
 Downloads use a temporary/partial file and atomic completion. QuickXorHash is
-checked when Graph supplies it. Large files use upload sessions above 4 MiB;
+checked when Graph supplies it. Full local sync verifies the download in a
+staging file before it touches the local file.
+Large files use upload sessions above 4 MiB;
 session URLs are persisted so an interrupted upload can resume while Graph
 still accepts the session.
 
@@ -214,9 +241,142 @@ configured limit.
 ### Full local sync
 
 With `on_demand = false`, the sync directory contains downloaded files and the
-local watcher observes ordinary filesystem changes. It debounces create/modify
-activity and uploads selected, non-excluded files. Deletes and folder creates
-are sent through Graph. This mode does not mount FUSE.
+local watcher observes ordinary filesystem changes, uploading selected,
+non-excluded files. This mode does not mount FUSE.
+
+A filesystem event only queues its path. Once the path has been quiet for half
+a second the disk and the tracked row decide what to send, because a save can
+arrive as open, modify, close or as delete, create. A path is treated as
+deleted only if a delete was reported or it was moved out of the sync directory,
+it is still missing, and the sync directory itself is there.
+
+Moving a file or folder out, including to the desktop trash, deletes it from
+OneDrive like any other local delete. The watcher then reports only the old name
+of a rename. The same happens if a file moves into a folder too new to be
+watched, so such a deletion waits until new folders have been listed. A new file
+with the size and nanosecond mtime of exactly one missing file is taken for that
+file, and the item moves instead. If notifications were lost, nothing counts as
+moved out. Renaming to an excluded name or into an unselected folder is not
+moving out: the item stays on OneDrive.
+
+A rename inside the sync directory is sent as a move, so the item keeps its ID,
+sharing links and version history. The queue remembers where a path came from,
+through several renames, and changes waiting inside a renamed folder follow it
+and wait until it has moved. The move is sent only if the old path is gone from
+disk, which keeps an app that saves by renaming the original to a backup from
+moving the item. Renaming over another tracked file sends the content to that
+item instead, and once it has arrived the item from the old path is deleted.
+
+The move carries the last known ETag. If OneDrive refuses it, the item is looked
+up: new content does not stop the move, but the row then keeps its old revision
+so that the next delta still downloads that content. If the item was moved or
+deleted on OneDrive, or the name is taken there, it is left alone and the local
+file or folder is sent as new. An unsent edit is uploaded right after the move.
+
+Every download and remote folder is a local change too, so a file is hashed and
+sent only if OneDrive does not already have those bytes, and a tracked folder is
+never created again. New folders are created before their contents, and their
+contents are read from disk, because nothing reports files that were moved in
+with their folder or written before the watch was in place. A folder that
+already exists on OneDrive is adopted. A new file is created with a
+precondition, so it cannot replace one of the same name that this device has
+not seen; the next delta settles both under the content rules below. Symlinked
+folders and everything inside an excluded folder are not sent.
+
+Changes that cannot be sent wait in memory. While paused they keep
+accumulating and are sent on resume. Being offline, throttled or signed out
+holds everything without costing attempts; any other failure is retried with
+the upload queue's backoff and given up after eight attempts, with the item in
+error and the local file untouched. A conflict is not retried, since the next
+delta settles it. At startup, and when the kernel drops notifications, full local sync checks
+the sync directory against SQLite once the `.ferricdrive-sync` marker matches
+`local_sync_root`. It queues edited tracked files, newly created files and
+folders, missing tracked files (matched against unique new files with the same
+size and nanosecond mtime as renames, otherwise deleted against their ETag),
+and missing tracked folders (deleted item by item). Paths recorded in
+`kept_local` are skipped so files kept after a remote deletion are not
+re-uploaded unless their bytes later change; kept folders are not recreated
+remotely, though new or edited files inside them are still sent. Vanished
+`kept_local` entries are pruned. On the first start after upgrading from a
+version without a marker, the marker is written only if at least one tracked
+item exists on disk, and offline deletes are skipped for that single boot.
+If the marker is missing or mismatched, or `sync_dir` changed, offline sync
+and live deletes pause with an error until the sync directory is mounted
+again, when the watcher is re-established. Renames and deletions that were
+still waiting in memory when the daemon stopped are recovered by the next
+startup scan.
+
+A local delete is sent with the last known ETag. If OneDrive has a newer
+revision, that revision stays and the next delta downloads it. Folders go after
+their contents, and only once OneDrive lists them as empty: a folder holding
+items this device never had, or excludes, is kept and created again locally. A
+refused delete keeps its row with an error. `local_layout` is held while the
+engine itself moves or removes local copies of items that still exist on
+OneDrive, so the watcher cannot mistake that for a deletion.
+
+The sync directory holds the user's real files, so one rule governs every
+remote change: local bytes are replaced or removed only when OneDrive can give
+them back, meaning their QuickXorHash equals the last version synced or the
+incoming one. Anything unknown counts as unsent and is kept: unreadable, a
+symlink, a directory where a file is expected, or a file whose size or mtime
+moved while it was hashed. Timestamps never decide; they only guard a hash
+against a file that changed while being read.
+
+The last synced version is the verified `local_files` record (written after
+each download and upload), else the hash Graph reported. An upload takes its
+record before reading the file, and records nothing if the file moved during
+the upload, so a later edit is never mistaken for the sent version.
+
+For an incoming file, under the item lock:
+
+1. The tracked row is at this path, has the same ETag, and the file exists:
+   refresh metadata only. A full resync lists everything and must not read it
+   all.
+2. The local hash equals the incoming hash: adopt it without downloading.
+3. The tracked row is at this path, OneDrive's content is unchanged (same hash,
+   or same cTag when a hash is missing) and the file exists: update the row
+   only. A local edit stays pending.
+4. Otherwise download to a hidden `.ferricdrive-<id>.part` file beside the
+   destination. The watcher ignores it and an interrupted transfer resumes it.
+   A hash mismatch deletes it and leaves the local file alone. At commit the
+   local file is hashed again and replaced only if its hash is the last synced
+   one or the incoming one; otherwise it is first renamed to a conflict copy.
+
+Rules 1 and 3 require the row's own path because after a remote rename the file
+at the new path may be an unrelated user file. Rule 4 then keeps it.
+
+Conflict copies are `{stem}_conflict_{timestamp}`, with a counter when the name
+is taken, and are never overwritten. A failed download leaves the local file
+where it was and the next delta replays the item.
+
+A remote delete removes a file only if its hash is the last synced one;
+otherwise the file stays, its row is dropped and the item reports local-only.
+A folder delete removes the tracked, unmodified files below it, then the
+directories left empty, deepest first, and never recurses. Untracked, modified
+or symlinked content keeps its folder. Rows below it are dropped together,
+except items with a queued upload. Kept files are not uploaded by the delete;
+the watcher handles them when they next change.
+
+Renames and moves on OneDrive are followed here, so no clean copy is left at
+the old path (it would otherwise be seen as a new file). The filesystem moves
+first, the database second, and every step is a no-replace rename, so a replay
+of the same delta finishes whatever a crash interrupted.
+
+- A file moves to its new path, creating parent folders, and the content rules
+  then run there. An unsent edit travels with the file and stays pending.
+- If the new path is taken, the content rules run there first (an unrelated
+  file there becomes a conflict copy). Then the old copy is removed only if its
+  hash is the last synced one; otherwise it stays untracked and reports
+  local-only.
+- A folder is renamed together with the paths of everything below it in one
+  transaction. Graph reports only the folder, not its children. If both
+  folders exist, entries move one at a time without replacing anything; what
+  cannot move stays under the old folder and its row is dropped.
+- An item moved out of the selected folders follows the remote-delete rule
+  for its old local path, after the whole delta, since a later entry can move
+  it back.
+
+A parent directory replaced by a symlink is not detected.
 
 ## 7. Selective sync and exclusions
 
@@ -224,7 +384,8 @@ are sent through Graph. This mode does not mount FUSE.
 are not recorded in the mount/database by the delta path and are left untouched
 in OneDrive. Selection is applied before workers start and checked again on
 mount operations and explicit uploads. Moving an item outside the selection
-on OneDrive removes its stale listing while preserving queued edits. A blocked
+on OneDrive removes its stale listing while preserving queued edits. Full local
+sync also removes the unmodified local copy and keeps the rest. A blocked
 mount operation returns permission denied before any Graph mutation.
 
 `excluded_patterns` filters local and remote names. Matching is
@@ -240,6 +401,9 @@ The remote file stays in place until a conditional upload succeeds. A busy
 destination, an already uploading source, a missing revision or two remote
 identities prevent replacement. Keep the draft and retry after sync or save
 under a new name. A pending replacement must finish before another rename.
+
+Full local sync keeps a conflict as a renamed local copy beside the downloaded
+version; see [Full local sync](#full-local-sync).
 
 Ordinary updates use the recorded ETag in `If-Match`. A Graph precondition
 failure is a conflict, not permission to overwrite. FUSE and the retry worker

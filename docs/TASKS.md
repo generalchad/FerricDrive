@@ -12,7 +12,9 @@ work exists. Historical completed notes remain in `DEVLOG.md`.
 4. Keep the change to one logical outcome and update docs/user notes with it.
 5. Apply the [change requirements](ENGINEERING.md#additional-requirements-by-change).
    Run focused tests, all applicable local gates and the SonarQube secrets
-   scan. Track CI and the candidate's SonarQube Quality Gate through sign-off.
+   scan. Open a pull request so that
+   [SonarQube runs](ENGINEERING.md#keep-sonarqube-running), and track CI and the
+   candidate's Quality Gate through sign-off.
 6. For FUSE, OAuth, Graph, database, D-Bus, installer, or data-preservation
    changes, state the failure path and recovery behavior in the PR.
 
@@ -24,7 +26,7 @@ work exists. Historical completed notes remain in `DEVLOG.md`.
 | OAuth/browser/device code | `crates/graph-client/src/auth.rs`, `pkce.rs`, `setup.rs` |
 | Config/defaults | `crates/sync-engine/src/config.rs`, `crates/flyout/src/settings.rs` |
 | Delta/reconciliation | `crates/sync-engine/src/engine/delta.rs` |
-| Local watcher/full sync | `crates/sync-engine/src/engine/local.rs`, `watcher.rs` |
+| Local watcher/full sync | `crates/sync-engine/src/engine/local.rs`, `local_changes.rs`, `local_renames.rs`, `local_content.rs`, `watcher.rs`, `db/local_files.rs` |
 | Retry/upload | `crates/sync-engine/src/engine/uploads.rs`, `db.rs` |
 | Cache/pin/unpin | `crates/sync-engine/src/engine/cache.rs`, `pin.rs` |
 | FUSE operations | `crates/vfs/src/filesystem.rs`, `mount.rs`, `pending.rs` |
@@ -119,6 +121,13 @@ Compare the exported copy privately before resuming.
 - Exercise offline, sleep/resume, throttling, and 410 delta resync.
 - Test large drives, many small files, and nested selected folders.
 - Install, upgrade, uninstall, and purge on a clean Linux user account.
+- In full local sync, verify against a real drive that a delete with an outdated
+  ETag and a folder create under an existing name are refused as in the mocks,
+  and that a move with an outdated ETag or onto a taken name is too. Move a file
+  and a folder to the desktop trash, check the OneDrive recycle bin, then
+  restore them from the trash. Test creating, deleting, and renaming files
+  while the daemon is stopped, unmounting the sync disk before startup, and
+  restarting after keeping a modified file deleted on OneDrive.
 - Verify Dolphin overlays and service menus on supported KDE releases.
 
 These require human/operator confirmation; automated tests are necessary but

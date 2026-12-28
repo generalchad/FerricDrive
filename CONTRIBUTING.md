@@ -60,6 +60,10 @@ Report security problems privately as described in
 
 ## Pull requests
 
+SonarQube is how we keep up with code health, and it only analyzes pull requests
+and `main`. Open yours early and
+[act on its findings](docs/ENGINEERING.md#keep-sonarqube-running).
+
 Keep a pull request to one logical change. Explain the user-visible outcome,
 failure modes considered, and validation performed. Do not include tokens,
 real OneDrive item names, or a personal database/configuration.

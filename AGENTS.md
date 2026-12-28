@@ -27,6 +27,10 @@ service, a D-Bus control surface, a tray/flyout UI, and a command-line client.
   or a documented reason that they cannot be automated.
 - Never place tokens, client secrets, request bodies, or user file contents in
   logs or documentation.
+- SonarQube is how this project keeps up with code health. Always work in such
+  a way that it runs: it analyzes only pull requests and `main`, so every change
+  needs an open pull request. Read its findings and act on them, as described in
+  [ENGINEERING.md](docs/ENGINEERING.md#keep-sonarqube-running).
 - Apply every matching change category and gate in
   [ENGINEERING.md](docs/ENGINEERING.md#additional-requirements-by-change).
   Run SonarQube secrets checks on changed files before each local commit.
@@ -46,9 +50,10 @@ service, a D-Bus control surface, a tray/flyout UI, and a command-line client.
   `diff --check` discipline but not Rust build gates.
 - Inspect the worktree before staging. Include only files belonging to the
   current logical unit; never commit or revert unrelated user changes.
-- Commit completed work locally so the maintainer is left with review and push
-  only. Do not push, force-push, amend existing commits, or alter branch history
-  unless the user explicitly asks.
+- Commit completed work locally, then push the work branch and open or update
+  its pull request into `main` so that SonarQube analyzes it. Do not merge, push
+  to `main`, force-push, amend existing commits, or alter branch history unless
+  the user explicitly asks.
 - Report any validation gap or human-only acceptance step in the final response
   and leave it visible rather than presenting the task as fully verified.
 

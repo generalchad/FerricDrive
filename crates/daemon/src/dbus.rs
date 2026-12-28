@@ -271,7 +271,7 @@ pub async fn export_dbus(
     // - AllowReplacement: a future daemon instance can take over from us.
     // - ReplaceExisting:  forcibly replace any current holder that has set
     //   AllowReplacement (including zombie instances of ourselves).
-    let flags = RequestNameFlags::AllowReplacement | RequestNameFlags::ReplaceExisting;
+    let flags = RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::REPLACE_EXISTING;
     let reply = conn
         .request_name_with_flags("com.onedrive.linux1", flags)
         .await?;

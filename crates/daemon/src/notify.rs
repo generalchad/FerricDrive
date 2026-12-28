@@ -48,7 +48,7 @@ impl Urgency {
 /// interrupting sync over.
 pub async fn notify(conn: &Connection, summary: &str, body: &str, urgency: Urgency) {
     let mut hints = std::collections::HashMap::new();
-    hints.insert("urgency", zbus::zvariant::Value::U8(urgency.hint()));
+    hints.insert("urgency", zbus::Variant::U8(urgency.hint()));
 
     let result = conn
         .call_method(

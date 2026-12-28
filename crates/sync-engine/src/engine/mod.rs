@@ -3,21 +3,23 @@
 //! The engine's responsibilities are split across submodules:
 //! - [`delta`]  — remote delta sync, download, reconciliation, cache cleanup
 //! - [`local`]  — local filesystem watcher and uploads
+//! - `local_changes` — full-sync rules for sending local changes
+//! - `local_content` — full-sync rules for replacing and removing local files
+//! - `local_moves` / `local_renames` — moves made on OneDrive / on this device
 //! - [`pin`]    — pin/unpin (always-on-device) handling
 use crate::{
     config::Config,
     db::{Database, DbItem},
     state::{SyncEvent, SyncState},
-    watcher::{EventDebouncer, LocalWatcher},
+    watcher::{LocalChanges, LocalWatcher},
 };
-use chrono::Utc;
 use dashmap::DashMap;
 use graph_client::{AuthManager, DeltaResponse, DriveItem, GraphClient, GraphError};
 use std::{
     path::Path,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Instant,
@@ -28,6 +30,21 @@ use tracing::{debug, error, info, warn};
 mod cache;
 mod delta;
 mod local;
+mod local_changes;
+mod local_content;
+#[cfg(test)]
+mod local_content_tests;
+mod local_moves;
+#[cfg(test)]
+mod local_moves_tests;
+#[cfg(test)]
+mod local_rename_tests;
+mod local_renames;
+mod local_scan;
+#[cfg(test)]
+mod local_scan_tests;
+#[cfg(test)]
+mod local_tests;
 mod pin;
 mod recovery;
 #[cfg(test)]
@@ -44,6 +61,16 @@ pub struct SyncEngine {
     event_tx: broadcast::Sender<SyncEvent>,
     paused: Arc<RwLock<bool>>,
     delta_polls: AtomicU64,
+    /// Set when a pass moved local folders in a way a delta cannot describe
+    /// (names swapped, a destination owned by another tracked folder). The
+    /// pass then drops its cursor so the next poll lists everything with its
+    /// real path and the file rules put the layout right.
+    relist: AtomicBool,
+    /// Held while local files and their rows disagree on purpose: the engine is
+    /// moving or removing a local copy whose item still exists on OneDrive.
+    /// The local watcher takes it before treating a missing path as a deletion.
+    /// Taken before any item lock.
+    local_layout: TokioMutex<()>,
     /// Cache directory for on-demand file storage (outside the FUSE mountpoint).
     cache_dir: Option<std::path::PathBuf>,
     /// Per-item locks to prevent concurrent downloads/uploads of the same file.
@@ -67,6 +94,8 @@ impl SyncEngine {
             auth,
             event_tx,
             delta_polls: AtomicU64::new(0),
+            relist: AtomicBool::new(false),
+            local_layout: TokioMutex::new(()),
             paused: Arc::new(RwLock::new(false)),
             cache_dir,
             item_locks: Arc::new(DashMap::new()),
@@ -565,6 +594,7 @@ impl PathExt for Path {
 #[cfg(test)]
 mod test_support {
     use super::*;
+    use chrono::Utc;
     use graph_client::auth::TokenSet;
     use std::fs;
 
