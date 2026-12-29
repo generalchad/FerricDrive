@@ -58,6 +58,13 @@ fn skip(reason: &str) {
 }
 
 fn test_graph(server_uri: &str, token_dir: &Path) -> Arc<GraphClient> {
+    Arc::new(GraphClient::with_base_url(
+        test_auth(token_dir),
+        server_uri.to_string(),
+    ))
+}
+
+fn test_auth(token_dir: &Path) -> Arc<AuthManager> {
     let token = TokenSet {
         access_token: "test-token".into(),
         refresh_token: Some("refresh".into()),
@@ -65,8 +72,7 @@ fn test_graph(server_uri: &str, token_dir: &Path) -> Arc<GraphClient> {
         token_type: "Bearer".into(),
         scope: "Files.ReadWrite.All".into(),
     };
-    let auth = Arc::new(AuthManager::for_tests(token, token_dir.join("tokens.json")));
-    Arc::new(GraphClient::with_base_url(auth, server_uri.to_string()))
+    Arc::new(AuthManager::for_tests(token, token_dir.join("tokens.json")))
 }
 
 fn test_config(sync_dir: &Path) -> Config {
@@ -1286,6 +1292,156 @@ async fn selected_fixture(
     .unwrap()
     .with_sync_folders(folders);
     (db, engine, fs)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nested_folder_pin_survives_restart_offline_and_unpins_only_its_descendants() {
+    if !fuse_available().await {
+        skip("no /dev/fuse or fusermount3 available");
+        return;
+    }
+
+    const LEFT: &[u8] = b"pinned left bytes";
+    const DEEP: &[u8] = b"pinned nested bytes";
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    for (id, content) in [("left", LEFT), ("deep", DEEP)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/me/drive/items/{id}/content")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(content))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let mount = root.path().join("mount");
+    let cache = root.path().join("cache");
+    std::fs::create_dir_all(&mount).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    let db_path = root.path().join("items.db");
+    let db = Arc::new(Database::open(&db_path).unwrap());
+    let auth = test_auth(root.path());
+    let graph = Arc::new(GraphClient::with_base_url(auth.clone(), server.uri()));
+    let config = Arc::new(test_config(&mount));
+    let (engine, _) = SyncEngine::new(
+        config.clone(),
+        db.clone(),
+        graph.clone(),
+        auth.clone(),
+        Some(cache.clone()),
+    );
+    let engine = Arc::new(engine);
+    let items = serde_json::from_value(serde_json::json!([
+        {"id":"folder","name":"folder[pin]","folder":{},"parentReference":{"id":"root","path":"/drive/root:"}},
+        {"id":"nested","name":"nested","folder":{},"parentReference":{"id":"folder","path":"/drive/root:/folder[pin]"}},
+        {"id":"left","name":"left.txt","size":LEFT.len(),"eTag":"left-etag","file":{},"parentReference":{"id":"folder","path":"/drive/root:/folder[pin]"}},
+        {"id":"deep","name":"deep.txt","size":DEEP.len(),"eTag":"deep-etag","file":{},"parentReference":{"id":"nested","path":"/drive/root:/folder[pin]/nested"}},
+        {"id":"sibling","name":"sibling.txt","size":8,"file":{},"parentReference":{"id":"root","path":"/drive/root:"}}
+    ]))
+    .unwrap();
+    engine.handle_delta(items).await.unwrap();
+
+    let folder = mount.join("folder[pin]");
+    let mut pin_events = engine.subscribe();
+    engine.clone().pin_item(&folder).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                pin_events.recv().await.unwrap(),
+                sync_engine::SyncEvent::SyncCompleted
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("folder pin completes every descendant download");
+    for (id, expected) in [("left", LEFT), ("deep", DEEP)] {
+        let item = db.get_item_by_id(id).await.unwrap().unwrap();
+        assert!(item.pinned, "{id} should persist its pin");
+        assert!(!item.is_placeholder, "{id} should be locally available");
+        assert_eq!(std::fs::read(cache.join(id)).unwrap(), expected);
+    }
+    let before_offline = server.received_requests().await.unwrap().len();
+    assert_eq!(before_offline, 2, "only the two pinned files are fetched");
+
+    // Reopen SQLite and use an unreachable Graph endpoint. The mounted reads
+    // must come entirely from the durable cache after the process restart.
+    drop(engine);
+    drop(db);
+    let db = Arc::new(Database::open(&db_path).unwrap());
+    let offline_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&offline_server)
+        .await;
+    let offline_graph = Arc::new(GraphClient::with_base_url(
+        auth.clone(),
+        offline_server.uri(),
+    ));
+    let (offline_engine, _) = SyncEngine::new(
+        config.clone(),
+        db.clone(),
+        offline_graph.clone(),
+        auth.clone(),
+        Some(cache.clone()),
+    );
+    assert_eq!(
+        offline_engine.cache_usage().await,
+        LEFT.len() as u64 + DEEP.len() as u64
+    );
+    let offline_fs = vfs::OneDriveFS::new(
+        db.clone(),
+        offline_graph,
+        mount.clone(),
+        cache.clone(),
+        config.excluded_patterns.clone(),
+        Duration::from_secs(900),
+    )
+    .await
+    .unwrap();
+    let handle = fuse3::raw::Session::new(fuse3::MountOptions::default())
+        .mount_with_unprivileged(offline_fs, &mount)
+        .await
+        .expect("mount pinned cache while Graph is offline");
+    let read_mount = mount.clone();
+    let reads = tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            std::fs::read(read_mount.join("folder[pin]/left.txt")).unwrap(),
+            LEFT
+        );
+        assert_eq!(
+            std::fs::read(read_mount.join("folder[pin]/nested/deep.txt")).unwrap(),
+            DEEP
+        );
+    })
+    .await;
+    handle.unmount().await.unwrap();
+    reads.unwrap();
+    assert!(offline_server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        before_offline
+    );
+
+    // Reconnect and unpin the same nested tree. The unrelated sibling remains
+    // a cloud-only placeholder and never receives a cache file.
+    let (reconnected, _) =
+        SyncEngine::new(config, db.clone(), graph.clone(), auth, Some(cache.clone()));
+    reconnected.unpin_item(&folder).await.unwrap();
+    for id in ["left", "deep"] {
+        let item = db.get_item_by_id(id).await.unwrap().unwrap();
+        assert!(!item.pinned, "{id} should be unpinned");
+        assert!(item.is_placeholder, "{id} should return to cloud-only");
+        assert!(
+            !cache.join(id).exists(),
+            "{id}'s cache file should be removed"
+        );
+    }
+    let sibling = db.get_item_by_id("sibling").await.unwrap().unwrap();
+    assert!(!sibling.pinned);
+    assert!(sibling.is_placeholder);
+    assert!(!cache.join("sibling").exists());
 }
 
 async fn write_existing(fs: &vfs::OneDriveFS, close: bool) {

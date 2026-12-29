@@ -49,6 +49,18 @@ pub struct PendingUpload {
     pub last_error: Option<String>,
 }
 
+// Under SQLite's binary collation '/' immediately precedes '0'. This
+// indexed half-open range matches literal descendants even for names
+// containing GLOB metacharacters, without including similarly named siblings.
+fn pin_path_bounds(path: &Path) -> Result<(String, String, String)> {
+    let exact = path
+        .to_str()
+        .context("invalid pin path")?
+        .trim_end_matches('/');
+    anyhow::ensure!(!exact.is_empty(), "invalid pin path");
+    Ok((exact.to_owned(), format!("{exact}/"), format!("{exact}0")))
+}
+
 fn read_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingUpload> {
     Ok(PendingUpload {
         item_id: row.get(0)?,
@@ -1045,46 +1057,90 @@ impl Database {
         .await
     }
 
-    /// Pin or unpin an item and all items recursively under it (by local path prefix).
+    /// Pin or unpin an item and its literal descendants using the path index.
     pub async fn set_pinned_for_path(&self, path: &Path, pinned: bool) -> Result<usize> {
-        let path_str = path.to_string_lossy().to_string();
+        let (exact, prefix, upper) = pin_path_bounds(path)?;
         self.with_conn(move |conn| {
-            // Match the exact path OR anything under it.
-            let glob = format!("{path_str}/*");
-            let n = conn.execute(
-                "UPDATE items SET pinned = ?1 WHERE local_path = ?2 OR local_path GLOB ?3",
-                params![pinned as i32, path_str, glob],
-            )?;
-            Ok(n)
-        })
-        .await
+            Ok(conn.execute(
+                "UPDATE items SET pinned = ?1 WHERE (local_path = ?2 OR (local_path >= ?3 AND local_path < ?4))
+                 AND EXISTS (SELECT 1 FROM items WHERE local_path = ?2)",
+                params![pinned as i32, exact, prefix, upper],
+            )?)
+        }).await
     }
 
-    /// All non-folder items whose local_path is under `path` (recursive).
+    /// All non-folder items whose local_path is literally under `path`.
     pub async fn get_files_under(&self, path: &Path) -> Result<Vec<DbItem>> {
-        let glob = format!("{}/*", path.to_string_lossy());
+        let (_, prefix, upper) = pin_path_bounds(path)?;
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, local_path, name, parent_id, etag, ctag, size,
                         modified_at, created_at, sha1_hash, quick_xor_hash,
                         is_folder, is_placeholder, sync_state, pinned
-                 FROM items WHERE local_path GLOB ?1 AND is_folder = 0",
+                 FROM items WHERE local_path >= ?1 AND local_path < ?2 AND is_folder = 0",
             )?;
-            let items: Result<Vec<DbItem>, _> = stmt
-                .query_map(params![glob], |row| {
-                    row_to_item(row).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(std::io::Error::other(e.to_string())),
-                        )
-                    })
-                })?
-                .map(|r| r.map_err(anyhow::Error::from))
-                .collect();
-            items
+            let mut rows = stmt.query(params![prefix, upper])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(row_to_item(row)?);
+            }
+            Ok(items)
         })
         .await
+    }
+
+    /// Only the selected revision can report progress. A later edit owns its own state.
+    pub(crate) async fn pin_download_state(
+        &self,
+        item: &DbItem,
+        state: &SyncState,
+    ) -> Result<bool> {
+        let id = item.id.clone();
+        let etag = item.etag.clone();
+        let state = match state {
+            SyncState::Error(reason) => format!("error:{reason}"),
+            other => other.as_db_str().to_owned(),
+        };
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE items SET sync_state=?2 WHERE id=?1 AND pinned=1 AND etag IS ?3
+                 AND sync_state NOT IN ('local_only', 'conflict')
+                 AND (?2='syncing' OR sync_state='syncing')
+                 AND NOT EXISTS (SELECT 1 FROM upload_queue WHERE item_id=?1)
+                 AND NOT EXISTS (SELECT 1 FROM failed_uploads WHERE item_id=?1 AND snapshot IS NULL)",
+                params![id, state, etag],
+            )?;
+            Ok(changed == 1)
+        }).await
+    }
+
+    /// Serialize the final check and no-clobber installation with begin_edit.
+    pub(crate) async fn finish_pin_download(
+        &self,
+        item: &DbItem,
+        staged: Option<tempfile::TempPath>,
+        cache: PathBuf,
+    ) -> Result<bool> {
+        let (id, etag, size) = (item.id.clone(), item.etag.clone(), item.size);
+        self.with_conn(move |conn| {
+            let eligible: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1 AND pinned=1
+                 AND sync_state='syncing' AND etag IS ?2 AND size=?3)
+                 AND NOT EXISTS (SELECT 1 FROM upload_queue WHERE item_id=?1)
+                 AND NOT EXISTS (SELECT 1 FROM failed_uploads WHERE item_id=?1 AND snapshot IS NULL)",
+                params![id, etag, i64::try_from(size)?], |row| row.get(0))?;
+            if !eligible {
+                return Ok(false);
+            }
+            let source: &Path = staged.as_deref().unwrap_or(&cache);
+            let metadata = std::fs::symlink_metadata(source)?;
+            anyhow::ensure!(metadata.is_file() && metadata.len() == size, "invalid pin download");
+            if let Some(staged) = staged {
+                staged.persist_noclobber(cache).map_err(|error| error.error)?;
+            }
+            conn.execute("UPDATE items SET is_placeholder=0, sync_state='pinned' WHERE id=?1", [&id])?;
+            Ok(true)
+        }).await
     }
 
     /// Upsert many items in a single transaction — much faster than one-by-one
@@ -1978,6 +2034,99 @@ pub(crate) mod tests {
         .unwrap();
 
         assert!(db.get_upload_session("old").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_pin_cannot_replace_an_edit_or_reinstate_an_unpinned_file() {
+        let (dir, db) = open_temp_db();
+        let mut item = test_item("doc", "/sync/doc");
+        item.parent_id = Some("root".into());
+        item.size = 5;
+        item.is_placeholder = true;
+        db.upsert_item(&item).await.unwrap();
+        let cache = dir.path().join("doc");
+        let staged = || {
+            let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            std::fs::write(file.path(), b"cloud").unwrap();
+            Some(file.into_temp_path())
+        };
+        for protected in [false, true] {
+            db.set_pinned_for_path(&item.local_path, true)
+                .await
+                .unwrap();
+            assert!(db
+                .pin_download_state(&item, &SyncState::Syncing)
+                .await
+                .unwrap());
+            if protected {
+                // FUSE hydrated the file independently before the first write.
+                std::fs::write(&cache, b"other").unwrap();
+                db.set_placeholder(&item.id, false).await.unwrap();
+                assert!(db
+                    .finish_pin_download(&item, staged(), cache.clone())
+                    .await
+                    .is_err());
+                assert_eq!(std::fs::read(&cache).unwrap(), b"other");
+                db.begin_edit(&item.id, &cache).await.unwrap();
+                std::fs::write(&cache, b"local").unwrap();
+            } else {
+                db.set_pinned_for_path(&item.local_path, false)
+                    .await
+                    .unwrap();
+            }
+            assert!(!db
+                .finish_pin_download(&item, staged(), cache.clone())
+                .await
+                .unwrap());
+            assert!(!db
+                .pin_download_state(&item, &SyncState::Error("late".into()))
+                .await
+                .unwrap());
+            if protected {
+                assert_eq!(std::fs::read(&cache).unwrap(), b"local");
+            } else {
+                assert!(!cache.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recursive_pins_use_literal_case_sensitive_indexed_paths() {
+        let (_dir, db) = open_temp_db();
+        let paths = [
+            "/sync/é[*?]",
+            "/sync/é[*?]/child",
+            "/sync/é[*?]/nested/file",
+            "/sync/É[*?]/child",
+            "/sync/éX/child",
+            "/sync/é[*?]suffix/child",
+        ];
+        for (i, path) in paths.iter().enumerate() {
+            let mut item = test_item(&format!("id{i}"), path);
+            item.is_folder = i == 0;
+            db.upsert_item(&item).await.unwrap();
+        }
+        let path = Path::new(paths[0]);
+        assert_eq!(db.set_pinned_for_path(path, true).await.unwrap(), 3);
+        assert_eq!(db.get_files_under(path).await.unwrap().len(), 2);
+        for (i, _) in paths.iter().enumerate() {
+            assert_eq!(
+                db.get_item_by_id(&format!("id{i}"))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pinned,
+                i < 3
+            );
+        }
+        assert_eq!(db.set_pinned_for_path(path, false).await.unwrap(), 3);
+        assert!(db.pinned_ids().await.unwrap().is_empty());
+        let plan = db.with_conn(|conn| {
+            let mut stmt = conn.prepare("EXPLAIN QUERY PLAN SELECT id FROM items WHERE local_path >= ?1 AND local_path < ?2 AND is_folder = 0")?;
+            let rows = stmt.query_map(params!["/sync/é[*?]/", "/sync/é[*?]0"], |row| row.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.join(" | "))
+        }).await.unwrap();
+        assert!(plan.contains("INDEX"), "{plan}");
     }
 
     #[tokio::test]

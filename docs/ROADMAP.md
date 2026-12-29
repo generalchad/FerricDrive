@@ -102,7 +102,8 @@ renames, and deletes are implemented. Live-drive validation remains under
 Placeholders, hydration, cache-backed writes, pin/unpin, xattrs, POSIX modes,
 local symlinks, and bounded inode tables are implemented. A mount test
 covers selected folders and verifies that mutations outside the selection fail.
-Stress and live-account validation remain open.
+Another reopens a pinned folder offline, reads nested files through FUSE and
+checks unpinning after reconnect. Stress and live-account validation remain open.
 
 ### M3 - Safe transfer recovery
 

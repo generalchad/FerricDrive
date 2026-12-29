@@ -229,6 +229,9 @@ tray is unavailable, but `odctl` and the flyout require the D-Bus interface.
 With `on_demand = true`, files in the configured sync directory are served by
 FUSE. Opening a cloud-only file downloads it into the private cache. Pinned
 files and folders are downloaded asynchronously and protected from eviction.
+Folder pins apply to the selected folder and its tracked descendants, even
+when names contain square brackets. Check activity for errors before going
+offline. If a download fails, reconnect and pin the same path again.
 
 The default cache policy:
 

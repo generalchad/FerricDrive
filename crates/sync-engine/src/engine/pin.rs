@@ -1,191 +1,290 @@
 //! Pin / unpin: always-on-device file handling.
 
 use super::*;
+use anyhow::{ensure, Context};
+use futures::{stream, StreamExt};
 
 impl SyncEngine {
-    /// Pin a file or folder — mark it always-on-device and download immediately.
-    /// For folders, all files within are pinned and downloaded recursively.
+    /// Mark a file or folder for offline use and start any required downloads.
     pub async fn pin_item(self: Arc<Self>, path: &Path) -> anyhow::Result<()> {
-        let n = self.db.set_pinned_for_path(path, true).await?;
-        if n == 0 {
-            anyhow::bail!("Path not found in OneDrive: {:?}", path);
-        }
-
-        let cache_dir = self
-            .cache_dir
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("on_demand mode not active"))?;
-
-        // Collect files that need downloading: cloud-only or placeholder.
-        let to_download: Vec<_> = {
-            let item = self.db.get_item_by_path(path).await?;
-            if item.as_ref().map(|i| i.is_folder).unwrap_or(false) {
-                self.db
-                    .get_files_under(path)
-                    .await?
-                    .into_iter()
-                    .filter(|i| {
-                        i.is_placeholder
-                            || !matches!(i.sync_state, SyncState::Synced | SyncState::Pinned)
-                    })
-                    .collect()
-            } else {
-                item.into_iter()
-                    .filter(|i| {
-                        i.is_placeholder
-                            || !matches!(i.sync_state, SyncState::Synced | SyncState::Pinned)
-                    })
-                    .collect()
-            }
-        };
-
-        let total = to_download.len();
-        info!("Pinning {:?}: downloading {total} file(s)", path);
-
-        if total == 0 {
+        let (cache, mut files) = self.set_pin(path, true).await?;
+        files.retain(|item| {
+            item.is_placeholder
+                || !matches!(item.sync_state, SyncState::Synced | SyncState::Pinned)
+                || !cache.join(&item.id).is_file()
+        });
+        if files.is_empty() {
             return Ok(());
         }
+        Self::check_disk_space(&cache)?;
 
-        Self::check_disk_space(&cache_dir)?;
-
-        // Tray: show spinning icon while downloads are in progress.
-        if let Err(e) = self.event_tx.send(SyncEvent::SyncStarted) {
-            warn!("Failed to send SyncStarted event: {e}");
-        }
-
-        // Mark every file as Syncing immediately so overlays update at once.
-        for db_item in &to_download {
-            if let Err(e) = self
-                .db
-                .set_sync_state(&db_item.id, &SyncState::Syncing)
-                .await
-            {
-                warn!("Failed to set Syncing state for {}: {e}", db_item.id);
-            }
-            if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
-                path: db_item.local_path.clone(),
-                state: SyncState::Syncing,
-            }) {
-                warn!("Failed to send ItemStateChanged event: {e}");
-            }
-        }
-
-        // Counter: last download to finish sends SyncCompleted.
-        let remaining = Arc::new(AtomicUsize::new(total));
-
-        // Spawn background downloads so the D-Bus call returns immediately.
-        // Limit concurrency to avoid Graph API rate limiting.
-        let sem = Arc::new(Semaphore::new(self.config.max_download_threads.max(1)));
-        for db_item in to_download {
-            let graph = Arc::clone(&self.graph);
-            let db = Arc::clone(&self.db);
-            let tx = self.event_tx.clone();
-            let cache_dir = cache_dir.clone();
-            let item_local_path = db_item.local_path.clone();
-            let id = db_item.id.clone();
-            let etag = db_item.etag.clone();
-            let remaining = Arc::clone(&remaining);
-            let sem = Arc::clone(&sem);
-            let lock = self.item_lock(&id);
-
-            tokio::spawn(async move {
-                let _permit = sem.acquire().await;
-                let _guard = lock.lock().await;
-                let cache_path = cache_dir.join(&id);
-                if !cache_path.exists() {
-                    // Pinning a folder can mean many large files; each one
-                    // resumes rather than restarting if the run is interrupted.
-                    match graph
-                        .download_file_resumable(&id, &cache_path, etag.as_deref())
-                        .await
-                    {
-                        Ok(_) => {
-                            if let Err(e) = db.set_placeholder(&id, false).await {
-                                warn!("Pin: failed to clear placeholder for {id}: {e}");
-                            }
-                            if let Err(e) = db.set_sync_state(&id, &SyncState::Pinned).await {
-                                warn!("Pin: failed to set Pinned state for {id}: {e}");
-                            }
-                        }
-                        Err(e) => {
-                            error!("Pin download failed for {id}: {e}");
-                            if let Err(e2) = db
-                                .set_sync_state(&id, &SyncState::Error(e.to_string()))
-                                .await
-                            {
-                                warn!("Pin: failed to set Error state for {id}: {e2}");
-                            }
-                        }
-                    }
-                } else {
-                    if let Err(e) = db.set_placeholder(&id, false).await {
-                        warn!("Pin: failed to clear placeholder for {id}: {e}");
-                    }
-                    if let Err(e) = db.set_sync_state(&id, &SyncState::Pinned).await {
-                        warn!("Pin: failed to set Pinned state for {id}: {e}");
-                    }
-                }
-                if let Err(e) = tx.send(SyncEvent::ItemStateChanged {
-                    path: item_local_path,
-                    state: SyncState::Pinned,
-                }) {
-                    warn!("Pin: failed to send ItemStateChanged event: {e}");
-                }
-                // Last download signals completion so tray returns to idle.
-                if remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    if let Err(e) = tx.send(SyncEvent::SyncCompleted) {
-                        warn!("Pin: failed to send SyncCompleted event: {e}");
-                    }
-                }
-            });
-        }
-
+        // A single worker bounds both active transfers and waiting tasks on large trees.
+        let concurrency = self.config.max_download_threads.max(1);
+        let _ = self.event_tx.send(SyncEvent::SyncStarted);
+        tokio::spawn(async move {
+            stream::iter(files)
+                .for_each_concurrent(concurrency, |item| self.pin_file(item, &cache))
+                .await;
+            let _ = self.event_tx.send(SyncEvent::SyncCompleted);
+        });
         Ok(())
     }
 
-    /// Unpin a file or folder — remove it from cache and convert back to cloud-only placeholder.
-    /// For folders, all files within are unpinned recursively.
-    pub async fn unpin_item(&self, path: &Path) -> anyhow::Result<()> {
-        let n = self.db.set_pinned_for_path(path, false).await?;
-        if n == 0 {
-            anyhow::bail!("Path not found in OneDrive: {:?}", path);
+    async fn pin_file(&self, item: DbItem, cache: &Path) {
+        let lock = self.item_lock(&item.id);
+        let _guard = lock.lock().await;
+        if !self.report_pin_state(&item, SyncState::Syncing).await {
+            return;
         }
+        match self.download_pin(&item, cache).await {
+            Ok(true) => {
+                let _ = self.event_tx.send(SyncEvent::ItemStateChanged {
+                    path: item.local_path,
+                    state: SyncState::Pinned,
+                });
+            }
+            Ok(false) => {} // Unpinned, edited or superseded while downloading.
+            Err(_) => {
+                self.report_pin_state(&item, SyncState::Error("Pin download failed".into()))
+                    .await;
+            }
+        }
+    }
 
-        let cache_dir = self
+    async fn report_pin_state(&self, item: &DbItem, state: SyncState) -> bool {
+        match self.db.pin_download_state(item, &state).await {
+            Ok(true) => {
+                let _ = self.event_tx.send(SyncEvent::ItemStateChanged {
+                    path: item.local_path.clone(),
+                    state,
+                });
+                true
+            }
+            Ok(false) => false,
+            Err(_) => {
+                warn!("Could not record pin download state");
+                false
+            }
+        }
+    }
+
+    async fn download_pin(&self, item: &DbItem, cache: &Path) -> anyhow::Result<bool> {
+        let target = cache.join(&item.id);
+        let staged = if target.try_exists()? {
+            None
+        } else {
+            // The Graph downloader replaces its destination. Stage separately
+            // so a concurrent FUSE edit can never be replaced. Only resume
+            // partial transfers for the same item and revision.
+            let key = format!("{}\0{}", item.id, item.etag.as_deref().unwrap_or_default());
+            let staging = local_content::staging_path(&target, &key).with_extension("pin.tmp");
+            self.graph
+                .download_file_resumable(&item.id, &staging, item.etag.as_deref())
+                .await?;
+            Some(tempfile::TempPath::try_from_path(staging)?)
+        };
+        self.db.finish_pin_download(item, staged, target).await
+    }
+
+    /// Release eligible copies without evicting unfinished local edits.
+    pub async fn unpin_item(&self, path: &Path) -> anyhow::Result<()> {
+        let (cache, files) = self.set_pin(path, false).await?;
+        for item in files {
+            // Eviction rechecks pin and upload protection under the database lock.
+            if self
+                .db
+                .evict_cache_file(&item.id, &cache.join(&item.id))
+                .await?
+            {
+                let _ = self.event_tx.send(SyncEvent::ItemStateChanged {
+                    path: item.local_path,
+                    state: if item.sync_state == SyncState::Conflict {
+                        SyncState::Conflict
+                    } else {
+                        SyncState::CloudOnly
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_pin(&self, path: &Path, pinned: bool) -> anyhow::Result<(PathBuf, Vec<DbItem>)> {
+        use std::path::Component;
+        let cache = self
             .cache_dir
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("on_demand mode not active"))?;
-
-        let to_free: Vec<_> = {
-            let item = self.db.get_item_by_path(path).await?;
-            if item.as_ref().map(|i| i.is_folder).unwrap_or(false) {
-                self.db.get_files_under(path).await?
-            } else {
-                item.into_iter().collect()
-            }
+            .filter(|_| self.config.on_demand)
+            .context("on_demand mode not active")?;
+        ensure!(
+            path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir)),
+            "invalid pin path"
+        );
+        let path: PathBuf = path.components().collect();
+        ensure!(
+            path != self.config.sync_dir && path.starts_with(&self.config.sync_dir),
+            "invalid pin path"
+        );
+        let item = self
+            .db
+            .get_item_by_path(&path)
+            .await?
+            .context("path not found in OneDrive")?;
+        ensure!(
+            self.db.set_pinned_for_path(&path, pinned).await? > 0,
+            "pin target disappeared"
+        );
+        let files = if item.is_folder {
+            self.db.get_files_under(&path).await?
+        } else {
+            vec![item]
         };
+        Ok((cache.clone(), files))
+    }
+}
 
-        let protected = self.db.queued_upload_ids().await?;
-        for db_item in to_free {
-            if protected.contains(&db_item.id) {
-                continue;
-            }
-            // Remove cached file to free disk space.
-            let cache_path = cache_dir.join(&db_item.id);
-            if !self.db.evict_cache_file(&db_item.id, &cache_path).await? {
-                continue;
-            }
-            if let Err(e) = self.event_tx.send(SyncEvent::ItemStateChanged {
-                path: db_item.local_path,
-                state: SyncState::CloudOnly,
-            }) {
-                warn!("Unpin: failed to send ItemStateChanged event: {e}");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{tests::test_item, PendingUpload};
+    use crate::engine::test_support::engine;
+    use std::time::Duration;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    async fn completion(rx: &mut broadcast::Receiver<SyncEvent>) -> Vec<SyncEvent> {
+        let mut events = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let done = matches!(event, SyncEvent::SyncCompleted);
+            events.push(event);
+            if done {
+                return events;
             }
         }
-
-        info!("Unpinned {:?}", path);
-        Ok(())
     }
 
-    // ── Cleanup ────────────────────────────────────────────────────────────────
+    #[tokio::test]
+    async fn download_failure_reports_error_and_retry_pins() {
+        let server = MockServer::start().await;
+        let fail = Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount_as_scoped(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let sync = Arc::new(engine(temp.path(), &server.uri()));
+        let path = temp.path().join("mount/doc");
+        let mut item = test_item("doc", path.to_str().unwrap());
+        item.size = 5;
+        item.is_placeholder = true;
+        item.sync_state = SyncState::CloudOnly;
+        sync.db.upsert_item(&item).await.unwrap();
+        let mut rx = sync.subscribe();
+        sync.clone().pin_item(&path).await.unwrap();
+        let events = completion(&mut rx).await;
+        let row = sync.db.get_item_by_id("doc").await.unwrap().unwrap();
+        assert!(row.pinned && row.is_placeholder);
+        assert!(matches!(row.sync_state, SyncState::Error(_)));
+        assert!(events.iter().any(|event| matches!(event, SyncEvent::ItemStateChanged { state: SyncState::Error(message), .. } if message == "Pin download failed")));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            SyncEvent::ItemStateChanged {
+                state: SyncState::Pinned,
+                ..
+            }
+        )));
+        drop(fail);
+        let short = Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"bad"))
+            .mount_as_scoped(&server)
+            .await;
+        sync.clone().pin_item(&path).await.unwrap();
+        let events = completion(&mut rx).await;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SyncEvent::ItemStateChanged {
+                state: SyncState::Error(_),
+                ..
+            }
+        )));
+        assert!(!temp.path().join("cache/doc").exists());
+        drop(short);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello"))
+            .mount(&server)
+            .await;
+        sync.clone().pin_item(&path).await.unwrap();
+        let events = completion(&mut rx).await;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SyncEvent::ItemStateChanged {
+                state: SyncState::Pinned,
+                ..
+            }
+        )));
+        assert_eq!(
+            std::fs::read(temp.path().join("cache/doc")).unwrap(),
+            b"hello"
+        );
+        let row = sync.db.get_item_by_id("doc").await.unwrap().unwrap();
+        assert!(row.pinned && !row.is_placeholder && row.sync_state == SyncState::Pinned);
+    }
+
+    #[tokio::test]
+    async fn pin_preserves_queued_and_failed_sources_and_invalid_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut sync = engine(temp.path(), "unused");
+        let path = temp.path().join("mount/doc");
+        let mut item = test_item("doc", path.to_str().unwrap());
+        item.parent_id = Some("root".into());
+        item.sync_state = SyncState::LocalOnly;
+        sync.db.upsert_item(&item).await.unwrap();
+        let source = temp.path().join("cache/doc");
+        std::fs::write(&source, b"local").unwrap();
+        let entry = PendingUpload {
+            item_id: "doc".into(),
+            parent_id: "root".into(),
+            name: "doc".into(),
+            source_path: source.clone(),
+            attempts: 0,
+            next_attempt: chrono::Utc::now(),
+            last_error: None,
+        };
+        sync.db.enqueue_upload(&entry).await.unwrap();
+        Arc::get_mut(&mut sync.config).unwrap().on_demand = false;
+        assert!(Arc::new(sync).pin_item(&path).await.is_err());
+        let mut sync = engine(temp.path(), "unused");
+        assert!(!sync.db.get_item_by_id("doc").await.unwrap().unwrap().pinned);
+        Arc::get_mut(&mut sync.config).unwrap().on_demand = false;
+        assert!(sync.unpin_item(&path).await.is_err());
+        Arc::get_mut(&mut sync.config).unwrap().on_demand = true;
+        let sync = Arc::new(sync);
+        let mut rx = sync.subscribe();
+        sync.clone().pin_item(&path).await.unwrap();
+        completion(&mut rx).await;
+        let row = sync.db.get_item_by_id("doc").await.unwrap().unwrap();
+        assert!(row.pinned && row.sync_state == SyncState::LocalOnly);
+        assert_eq!(std::fs::read(&source).unwrap(), b"local");
+        assert!(sync
+            .db
+            .fail_upload(&entry, 1, "failed".into(), None, false)
+            .await
+            .unwrap());
+        sync.clone().pin_item(&path).await.unwrap();
+        completion(&mut rx).await;
+        let row = sync.db.get_item_by_id("doc").await.unwrap().unwrap();
+        assert!(row.pinned && matches!(row.sync_state, SyncState::Error(_)));
+        assert_eq!(std::fs::read(&source).unwrap(), b"local");
+        for invalid in [
+            PathBuf::new(),
+            temp.path().join("mount"),
+            path.join(".."),
+            temp.path().join("mount/missing"),
+        ] {
+            assert!(sync.clone().pin_item(&invalid).await.is_err());
+            assert!(sync.unpin_item(&invalid).await.is_err());
+        }
+    }
 }

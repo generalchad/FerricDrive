@@ -142,6 +142,11 @@ findmnt "$HOME/OneDrive"
 getfattr -n user.onedrive.syncstate "$HOME/OneDrive/path"
 ```
 
+For a folder pin, quote the path so the shell passes brackets literally.
+Check activity for failed downloads and run `odctl pin-status` to find
+missing cache files. After reconnecting, retry `odctl pin "/path/to/folder"`
+with the original folder path. Leave unsent edits and cache files in place.
+
 Inspect installed state without running destructive cleanup:
 
 ```bash

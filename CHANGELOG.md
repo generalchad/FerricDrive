@@ -12,6 +12,10 @@ Notable user-visible FerricDrive changes, newest first. The format follows
   sign-in. First-run setup explains device-code sign-in and how to choose
   a tenant for personal and work or school accounts.
 
+- Files On-Demand pins and unpins the selected folder even when its name
+  contains square brackets. Failed downloads now show an error in activity
+  instead of claiming that the file is available offline. Pin again to retry.
+
 - Full local sync uploads files that are edited in place. Such edits could be
   missed entirely before.
 
