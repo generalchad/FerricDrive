@@ -99,6 +99,10 @@ then refresh the list. If the daemon lacks the new method, use
 `odctl failed-uploads` for recovery history. Older cache copies without IDs
 still need manual copying.
 
+The flyout's **Review conflicting edits…** screen uses the same IDs.
+**Save local copy** waits for the daemon to confirm the export. If the
+daemon is older, the flyout still lists conflicts without export controls.
+
 Run `odctl metrics` before and after a workload. It prints numeric
 `key=value` lines. Compare tracked items and pending uploads across restarts.
 Inodes count the live file, directory and symlink entries excluding the mount

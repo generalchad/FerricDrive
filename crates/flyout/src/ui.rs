@@ -2,6 +2,8 @@
 //! header (status), storage meter, recent activity with state chips,
 //! and a three-button action row.
 
+mod conflicts;
+
 use crate::daemon::{human_bytes, relative_time, DaemonClient, Snapshot};
 use crate::settings::{self, Settings, AUTH_METHODS};
 use eframe::egui::{self, Color32, RichText, Rounding};
@@ -33,6 +35,7 @@ struct SettingsView {
 
 enum View {
     Status,
+    Conflicts(conflicts::Review),
     /// Editing config.toml through real controls rather than a text editor.
     Settings(Box<SettingsView>),
     /// Device-code sign-in: message, user code, verification URL.
@@ -146,6 +149,10 @@ impl FlyoutApp {
                 WARN,
                 format!("{} file(s) waiting to upload", s.pending_uploads),
             )
+        } else if s.conflicts.is_none() {
+            (WARN, "Could not check conflicts".into())
+        } else if s.conflicts.as_ref().is_some_and(|rows| !rows.is_empty()) {
+            (BAD, "Conflicting edits need review".into())
         } else if s.errors > 0 {
             (BAD, format!("Needs attention · {} errors", s.errors))
         } else if !s.progress.is_empty() {
@@ -250,6 +257,17 @@ Sync resumes automatically.",
                     );
                 });
             });
+            return;
+        }
+
+        if let View::Conflicts(review) = &mut self.view {
+            if review.finished_export() {
+                self.snap = self.client.fetch();
+                self.last_fetch = Instant::now();
+            }
+            if review.show(ctx, &self.client, self.snap.conflicts.as_deref()) {
+                self.view = View::Status;
+            }
             return;
         }
 
@@ -550,54 +568,9 @@ Sync resumes automatically.",
 
             ui.separator();
 
-            // ── Conflicts ─────────────────────────────────────────────
-            // Shown above recent activity because it is the one thing here
-            // that needs a decision from the user rather than just informing
-            // them. The recovery copy can outlive the original item.
-            if !s.conflicts.is_empty() {
-                ui.label(
-                    RichText::new("CHANGED IN BOTH PLACES")
-                        .size(10.5)
-                        .color(BAD)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(
-                        "These files changed in both places. Check odctl failed-uploads \
-                         and use odctl recover-upload to save your version for comparison.",
-                    )
-                    .color(MUTED)
-                    .size(11.0),
-                );
-                for (path, kept) in s.conflicts.clone().iter().take(5) {
-                    let name = std::path::Path::new(path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.clone());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&name).strong().size(12.5).color(BAD));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Show").clicked() {
-                                // Select the file in the file manager rather
-                                // than opening it — the point is to compare.
-                                let target = std::path::Path::new(path)
-                                    .parent()
-                                    .map(|p| p.to_path_buf())
-                                    .unwrap_or_default();
-                                let _ = std::process::Command::new("xdg-open").arg(target).spawn();
-                            }
-                            if !kept.is_empty() && ui.small_button("Your copy").clicked() {
-                                let _ = std::process::Command::new("xdg-open").arg(kept).spawn();
-                            }
-                        });
-                    });
-                }
-                if s.conflicts.len() > 5 {
-                    ui.label(
-                        RichText::new(format!("… and {} more", s.conflicts.len() - 5))
-                            .color(MUTED)
-                            .size(11.0),
-                    );
+            if s.conflicts.as_ref().is_some_and(|rows| !rows.is_empty()) {
+                if ui.button("Review conflicting edits…").clicked() {
+                    self.view = View::Conflicts(conflicts::Review::default());
                 }
                 ui.separator();
             }

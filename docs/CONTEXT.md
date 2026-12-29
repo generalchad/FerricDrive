@@ -441,6 +441,12 @@ The existing `GetConflicts` reply is unchanged. An unavailable snapshot
 has an empty copy path. A failed query returns a D-Bus error to the new
 client so that a missing list cannot be mistaken for a clean state.
 
+The flyout checks saved conflicts independently of item state counts.
+Only the legacy lookup depends on an item still showing a conflict.
+Older daemons fall back to `GetConflicts` without guessing IDs from paths.
+The editor keeps the selected ID across refreshes and waits for the
+daemon's export reply on a worker thread before confirming success.
+
 Small uploads use a normal Graph upload. Large uploads remember the Graph
 upload-session URL and resume from the returned offset if the session remains
 valid; a throttled probe keeps the session instead of restarting it. Expired

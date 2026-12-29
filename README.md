@@ -280,6 +280,12 @@ an error. Whole-drive changes arrive through normal delta polling.
 
 ### Recover a stopped upload or conflict
 
+In the flyout, choose **Review conflicting edits…**. Check the original
+OneDrive location, select **Save a copy…** for the revision you want,
+and choose a new absolute filename outside OneDrive. Wait for confirmation
+before comparing the files. If the save cannot be confirmed, check the
+destination and recovery history before retrying with a fresh filename.
+
 In Files On-Demand, run `odctl conflicts` to see up to 50 active conflicts.
 Use the original path and recovery ID to distinguish edits, even if the
 same file changed several times or has since moved. The newest IDs appear

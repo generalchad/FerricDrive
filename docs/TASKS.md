@@ -120,8 +120,9 @@ Compare the exported copy privately before resuming.
 
 - Exercise offline, sleep/resume, throttling, and 410 delta resync.
 - In Files On-Demand, edit the same file on two disposable clients while
-  offline. Reconnect, restart and check `odctl conflicts`. Save each local
-  edit separately, verify that a taken destination is refused and compare
+  offline. Reconnect, restart and compare the flyout's review list with
+  `odctl conflicts`. Save each local edit separately in the flyout,
+  verify that a taken destination is refused and compare
   both versions privately. Check that the cloud version stays unchanged
   and that each saved ID remains in `odctl failed-uploads`.
 - Test large drives, many small files, and nested selected folders.

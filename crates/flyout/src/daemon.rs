@@ -20,12 +20,50 @@ pub trait OneDriveControl {
     async fn pending_uploads(&self) -> zbus::Result<u32>;
     async fn top_level_folders(&self) -> zbus::Result<Vec<String>>;
     async fn get_conflicts(&self) -> zbus::Result<Vec<(String, String)>>;
+    async fn get_conflict_details(
+        &self,
+        include_legacy: bool,
+    ) -> zbus::Result<Vec<(i64, String, String)>>;
+    async fn recover_upload(&self, id: i64, destination: String) -> zbus::Result<()>;
     async fn cache_usage(&self) -> zbus::Result<u64>;
     async fn free_up_space(&self) -> zbus::Result<u64>;
     async fn get_pinned(&self) -> zbus::Result<Vec<(String, u64)>>;
     async fn pin_item(&self, path: String) -> zbus::Result<()>;
     async fn unpin_item(&self, path: String) -> zbus::Result<()>;
     async fn start_auth(&self) -> zbus::Result<(String, String, String)>;
+}
+
+#[derive(Clone)]
+pub struct Conflict {
+    /// Older daemons and legacy cache copies have no addressable recovery ID.
+    pub id: Option<i64>,
+    pub path: String,
+    pub kept: String,
+}
+
+impl Conflict {
+    fn new((id, path, kept): (i64, String, String)) -> Self {
+        Self {
+            id: (id > 0).then_some(id),
+            path,
+            kept,
+        }
+    }
+}
+
+async fn conflicts(
+    details: zbus::Result<Vec<(i64, String, String)>>,
+    legacy: impl std::future::Future<Output = zbus::Result<Vec<(String, String)>>>,
+) -> zbus::Result<Vec<Conflict>> {
+    match details {
+        Ok(rows) => Ok(rows.into_iter().map(Conflict::new).collect()),
+        Err(zbus::Error::FDO(e)) if matches!(*e, zbus::fdo::Error::UnknownMethod(_)) => Ok(legacy
+            .await?
+            .into_iter()
+            .map(|(path, kept)| Conflict::new((0, path, kept)))
+            .collect()),
+        Err(e) => Err(e),
+    }
 }
 
 /// One UI-ready snapshot of everything the window shows.
@@ -43,8 +81,8 @@ pub struct Snapshot {
     pub progress: String,
     /// Edits queued for upload that have not reached OneDrive yet.
     pub pending_uploads: u32,
-    /// Files changed in both places: (path in the mount, preserved local copy).
-    pub conflicts: Vec<(String, String)>,
+    /// A failed query must not appear as an empty list.
+    pub conflicts: Option<Vec<Conflict>>,
     /// Bytes the on-demand cache is using.
     pub cache_usage: u64,
     /// Items kept on this device: (path, size).
@@ -125,11 +163,16 @@ impl DaemonClient {
                 _ => {}
             }
         }
-        // Only fetched when something is actually conflicted, so the common
-        // case costs nothing.
-        if snap.errors > 0 {
-            snap.conflicts = proxy.get_conflicts().await.unwrap_or_default();
-        }
+        // A delta can clear an item's error state while its saved edit still needs review.
+        let include_legacy = counts
+            .iter()
+            .any(|(state, count)| state == "conflict" && *count > 0);
+        snap.conflicts = conflicts(
+            proxy.get_conflict_details(include_legacy).await,
+            proxy.get_conflicts(),
+        )
+        .await
+        .ok();
         snap.cache_usage = proxy.cache_usage().await.unwrap_or(0);
         snap.pinned = proxy.get_pinned().await.unwrap_or_default();
         if let Ok((used, total)) = proxy.get_quota().await {
@@ -155,6 +198,18 @@ impl DaemonClient {
                 .collect();
         }
         snap
+    }
+
+    /// The daemon replies after copying and syncing the file, which can take
+    /// much longer than an ordinary status poll. Keep that wait off the UI.
+    pub fn recover_upload(&self, id: i64, destination: String) -> std::sync::mpsc::Receiver<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(proxy) = self.proxy.clone() {
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(block_on(proxy.recover_upload(id, destination)).is_ok());
+            });
+        }
+        rx
     }
 
     /// Folder names at the top of the drive, for the settings view. Empty when
@@ -237,6 +292,26 @@ pub fn human_bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_older_daemon_triggers_the_legacy_conflict_lookup() {
+        let legacy = async { Ok(vec![("doc".to_owned(), "copy".to_owned())]) };
+        let missing = zbus::fdo::Error::UnknownMethod("GetConflictDetails".into());
+        let rows = block_on(conflicts(Err(missing.into()), legacy)).unwrap();
+        assert_eq!(rows[0].id, None);
+        assert_eq!(rows[0].kept, "copy");
+
+        let unavailable = zbus::fdo::Error::Failed("Cannot read conflicts".into());
+        assert!(block_on(conflicts(Err(unavailable.into()), async { panic!() })).is_err());
+        let details = vec![
+            (42, "doc".to_owned(), String::new()),
+            (0, "old".to_owned(), "copy".to_owned()),
+        ];
+        let rows = block_on(conflicts(Ok(details), async { panic!() })).unwrap();
+        assert_eq!(rows[0].id, Some(42));
+        assert!(rows[0].kept.is_empty());
+        assert_eq!(rows[1].id, None);
+    }
 
     #[test]
     fn human_bytes_units() {

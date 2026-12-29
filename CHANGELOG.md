@@ -10,6 +10,8 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 - `odctl conflicts` lists active Files On-Demand conflicts with recovery
   IDs and original paths, including multiple edits of the same file.
+- The flyout can save a local copy of a conflicting edit even after the
+  original item has moved or returned to a healthy sync state.
 
 ### Fixed
 
