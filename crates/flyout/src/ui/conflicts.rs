@@ -218,7 +218,10 @@ fn show_folder(ui: &mut egui::Ui, path: &str, label: &str) {
 }
 
 fn suggested_destination(path: &str, id: i64) -> String {
-    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+    let Some(name) = Path::new(path)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+    else {
         return String::new();
     };
     dirs::home_dir()
