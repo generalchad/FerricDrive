@@ -19,12 +19,12 @@ use std::{
     path::Path,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
 };
-use tokio::sync::{broadcast, Mutex as TokioMutex, RwLock, Semaphore};
+use tokio::sync::{broadcast, Mutex as TokioMutex, RwLock};
 use tracing::{debug, error, info, warn};
 
 mod cache;

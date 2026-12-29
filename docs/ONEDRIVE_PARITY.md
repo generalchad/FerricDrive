@@ -19,7 +19,7 @@ credentials, item identifiers, paths or file contents.
 | Capability | Owner | Support target | Evidence or acceptance test | Status |
 | --- | --- | --- | --- | --- |
 | Cloud placeholders | vfs | Read through the mount and reject short downloads | `edit_through_the_mount_reaches_onedrive`, `a_short_download_is_refused_rather_than_served_truncated` | Complete |
-| Pin and unpin | sync-engine | Keep selected descendants readable offline across restart | Pin a nested folder, restart offline, read every file, reconnect and unpin | Required |
+| Pin and unpin | sync-engine | Keep selected descendants readable offline across restart | `nested_folder_pin_survives_restart_offline_and_unpins_only_its_descendants` plus [live pin and retry checks](TASKS.md#p4-validate-long-running-metrics-on-real-drives) | Required |
 | Free space | sync-engine | Reclaim evictable cache while protecting pins and queued bytes | `an_explicit_free_up_takes_everything_evictable`, `pinned_and_queued_files_are_never_candidates` | Complete |
 | Personal and work accounts | graph-client | Sign in and refresh in separate single-account profiles | [O2](TASKS.md#o2-validate-personal-and-work-account-sign-in): browser and device code, denial and expiry with both account classes | Required |
 | Concurrent accounts and drives | sync-engine | Isolate roots, cursors, transfers and recovery per account | A2 migration and restart with colliding remote IDs, then disconnect one root | Deferred |

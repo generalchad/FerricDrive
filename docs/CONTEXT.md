@@ -228,9 +228,17 @@ interrupted open write may be incomplete, so the worker preserves it for
 manual export through `odctl recover-upload`. Queue entries created by
 older versions remain retries after migration.
 
-Pinning is asynchronous: a D-Bus call queues work. A folder pin downloads all
-applicable descendants and marks them protected from eviction. Unpinning
-converts eligible items back to cloud-only.
+Pinning is asynchronous. The D-Bus call queues work. Folder operations
+match literal path components and apply to tracked descendants. Full
+local sync rejects pin and unpin before changing stored flags.
+
+Pin downloads use separate staging files. Before publishing a pinned
+state, the engine checks the revision, file size, pin intent and pending
+edits. Installation cannot overwrite a cache file that appeared during
+the transfer. A failed download retains pin intent and reports an error.
+Repeat the pin after reconnecting. Completed pins survive a restart and
+remain readable offline. Unpinning converts eligible items back to
+cloud-only and preserves unsent edits.
 
 The cache limit is enforced with LRU candidates. Automatic eviction protects
 files used within the last hour, pinned files, temporary download parts, and

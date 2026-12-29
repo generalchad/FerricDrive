@@ -111,6 +111,11 @@ counts before and after repeated directory walks, edits, reconnect and
 restart. Check that the backlog drains, inode counts settle after forget,
 and protected cache contents survive. Investigate sustained growth.
 
+On a disposable drive, pin a nested folder and wait for the downloads to
+finish. Restart offline and open the files, then reconnect and unpin.
+Verify an unrelated folder stays unchanged. Interrupt a separate pin and
+check that retrying after reconnect makes the missing files available.
+
 ## O. Ongoing acceptance
 
 Run `cargo test -p sync-engine reliability_tests` for the M6 synthetic workload.
