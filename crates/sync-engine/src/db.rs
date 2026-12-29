@@ -61,6 +61,21 @@ fn pin_path_bounds(path: &Path) -> Result<(String, String, String)> {
     Ok((exact.to_owned(), format!("{exact}/"), format!("{exact}0")))
 }
 
+/// Called inside with_conn's blocking worker, under the same lock as begin_edit.
+fn install_pin_copy(staged: Option<tempfile::TempPath>, cache: &Path, size: u64) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(staged.as_deref().unwrap_or(cache))?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() == size,
+        "invalid pin download"
+    );
+    if let Some(staged) = staged {
+        staged
+            .persist_noclobber(cache)
+            .map_err(|error| error.error)?;
+    }
+    Ok(())
+}
+
 fn read_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingUpload> {
     Ok(PendingUpload {
         item_id: row.get(0)?,
@@ -1132,12 +1147,7 @@ impl Database {
             if !eligible {
                 return Ok(false);
             }
-            let source: &Path = staged.as_deref().unwrap_or(&cache);
-            let metadata = std::fs::symlink_metadata(source)?;
-            anyhow::ensure!(metadata.is_file() && metadata.len() == size, "invalid pin download");
-            if let Some(staged) = staged {
-                staged.persist_noclobber(cache).map_err(|error| error.error)?;
-            }
+            install_pin_copy(staged, &cache, size)?;
             conn.execute("UPDATE items SET is_placeholder=0, sync_state='pinned' WHERE id=?1", [&id])?;
             Ok(true)
         }).await
