@@ -254,6 +254,7 @@ the local copy for review. It may be incomplete.
 odctl status
 odctl status --all
 odctl metrics
+odctl conflicts
 odctl pause
 odctl resume
 
@@ -279,8 +280,16 @@ an error. Whole-drive changes arrive through normal delta polling.
 
 ### Recover a stopped upload or conflict
 
-When a file changes both locally and on OneDrive, the flyout shows the
-conflict. Export your local version and compare it with the OneDrive file.
+In the flyout, choose **Review conflicting edits…**. Check the original
+OneDrive location, select **Save a copy…** for the revision you want,
+and choose a new absolute filename outside OneDrive. Wait for confirmation
+before comparing the files. If the save cannot be confirmed, check the
+destination and recovery history before retrying with a fresh filename.
+
+In Files On-Demand, run `odctl conflicts` to see up to 50 active conflicts.
+Use the original path and recovery ID to distinguish edits, even if the
+same file changed several times or has since moved. The newest IDs appear
+first. Export your local version and compare it with the OneDrive file.
 Each export clears that version from the active conflict list. You can still
 export it again. If snapshot storage is unavailable, make space for recovery
 copies before editing the affected file again.

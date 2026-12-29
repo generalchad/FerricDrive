@@ -167,6 +167,12 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
     );
     let stopped: Vec<(i64, String, String)> = proxy.call("FailedUploads", &(0_i64,)).await.unwrap();
     assert_eq!(stopped.len(), 1);
+    let details: Vec<(i64, String, String)> =
+        proxy.call("GetConflictDetails", &(false,)).await.unwrap();
+    assert_eq!(
+        details,
+        vec![(stopped[0].0, conflicts[0].0.clone(), conflicts[0].1.clone())]
+    );
     let dest = tmp.path().join("copy");
     let args = (stopped[0].0, dest.to_str().unwrap());
     let _: () = proxy.call("RecoverUpload", &args).await.unwrap();
@@ -174,5 +180,8 @@ async fn fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction() {
     assert_eq!(std::fs::read(&kept).unwrap(), b"local");
     assert!(proxy.call_method("RecoverUpload", &args).await.is_err());
     assert!(engine.conflicts(50).await.is_empty());
+    let details: Vec<(i64, String, String)> =
+        proxy.call("GetConflictDetails", &(false,)).await.unwrap();
+    assert!(details.is_empty());
     assert_eq!(engine.failed_uploads(0).await.unwrap(), stopped);
 }

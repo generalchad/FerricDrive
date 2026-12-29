@@ -29,7 +29,7 @@ credentials, item identifiers, paths or file contents.
 | Selective sync | sync-engine | Enforce top-level selection in both modes | `selective_mount_rejects_out_of_scope_mutations_before_graph` plus nested moves and restart in full sync | Required |
 | Known folder backup | sync-engine | Opt in and stop without losing existing local files | Start with a populated directory, interrupt setup, roll back and compare | Deferred |
 | Conflict preservation and export | daemon | Export each stopped FUSE revision independently | `fuse_conflict_can_be_exported_over_dbus_after_delta_and_eviction`, `repeated_retry_conflicts_have_independent_exports_after_restart` | Complete |
-| Conflict presentation and resolution | flyout | Show both versions and allow deliberate resolution | Edit offline on two clients, reconnect, review and preserve both, reopen after restart | Required |
+| Conflict presentation and resolution | flyout | Show both versions and allow deliberate resolution | `export_waits_for_confirmation_and_keeps_the_selected_revision_on_failure`, `only_an_older_daemon_triggers_the_legacy_conflict_lookup` plus [two-client review and export](TASKS.md#o-ongoing-acceptance) | Required |
 | Shell menus, overlays and tray | tray, vfs, Dolphin extension | Plasma and GNOME targets in the [platform matrix](PLATFORMS.md) | Run [session acceptance](PLATFORMS.md#session-acceptance) with and without a tray host | Required |
 | Windows Explorer extensions | Windows platform backend | Outside Linux scope | Revisit shell actions and placeholders on Windows under A6 | Not applicable |
 | Offline polling and reconnect | sync-engine | Keep cursor on outage and resume on the same endpoint | `offline_poll_preserves_cursor_then_resumes_on_the_same_endpoint` | Complete |

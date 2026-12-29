@@ -434,6 +434,19 @@ uploads in pages of 50 and export a copy to a new file outside the sync
 directory. Export waits for the copy to finish and leaves history intact.
 Neither command contacts Graph. Older clients can still control sync.
 
+`GetConflictDetails` pairs each active conflict with its existing recovery
+ID and original location, newest first, up to 50 entries. Callers can
+include older cache copies without recovery IDs (reported as zero).
+The existing `GetConflicts` reply is unchanged. An unavailable snapshot
+has an empty copy path. A failed query returns a D-Bus error to the new
+client so that a missing list cannot be mistaken for a clean state.
+
+The flyout checks saved conflicts independently of item state counts.
+Only the legacy lookup depends on an item still showing a conflict.
+Older daemons fall back to `GetConflicts` without guessing IDs from paths.
+The editor keeps the selected ID across refreshes and waits for the
+daemon's export reply on a worker thread before confirming success.
+
 Small uploads use a normal Graph upload. Large uploads remember the Graph
 upload-session URL and resume from the returned offset if the session remains
 valid; a throttled probe keeps the session instead of restarting it. Expired

@@ -109,13 +109,17 @@ Stress and live-account validation remain open.
 QuickXorHash, resumable downloads/uploads, durable upload sessions and retry
 entries, ETag update preconditions, conflict copies, and bounded retry are
 implemented. Stopped uploads and FUSE conflicts have durable records and local
-export via `odctl`. A mount and private D-Bus test covers conflict recovery. Live-account conflict and offline acceptance remain open.
+export via `odctl`. The `conflicts` command identifies each active revision
+by recovery ID and original path. A mount and private D-Bus test covers
+conflict recovery. Live-account conflict and offline acceptance remain open.
 
 ### M4 - Desktop and CLI controls
 
 The tray, egui flyout, settings, status, quota, recent activity, notifications,
 Dolphin overlays, and `odctl` are implemented. `odctl sync` requires a file path and acknowledges a
-background request. The flyout shows subsequent activity.
+background request. The flyout shows subsequent activity and lets users
+review and export a conflicting local edit without modifying OneDrive.
+Two-client desktop acceptance remains under [O](TASKS.md#o-ongoing-acceptance).
 
 ### M5 - Packaging and release provenance
 
