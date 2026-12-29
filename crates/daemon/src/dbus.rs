@@ -180,6 +180,22 @@ impl OneDriveInterface {
             .collect())
     }
 
+    /// Recovery ID, mount path, and preserved copy path (empty if unavailable).
+    async fn get_conflict_details(
+        &self,
+        include_legacy: bool,
+    ) -> zbus::fdo::Result<Vec<(i64, String, String)>> {
+        self.engine
+            .conflict_details(include_legacy)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(id, path, kept)| (id, path.to_string_lossy().into_owned(), kept))
+                    .collect()
+            })
+            .map_err(|_| zbus::fdo::Error::Failed("Cannot read conflicts".into()))
+    }
+
     /// Names of the folders at the top of the drive, for a selection UI.
     async fn top_level_folders(&self) -> zbus::fdo::Result<Vec<String>> {
         Ok(self.engine.top_level_folders().await)
@@ -358,6 +374,7 @@ mod tests {
     async fn failed_upload_is_listed_and_missing_source_returns_a_bus_error() {
         let dir = tempfile::tempdir().unwrap();
         let (api, db) = interface(dir.path());
+        assert!(api.get_conflict_details(false).await.unwrap().is_empty());
         assert!(api.failed_uploads(0).await.unwrap().is_empty());
         db.enqueue_upload(&PendingUpload {
             item_id: "item".into(),
@@ -380,5 +397,59 @@ mod tests {
                 .await,
             Err(zbus::fdo::Error::Failed(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn conflict_details_work_without_fuse() {
+        use sync_engine::{DbItem, SyncState};
+        let dir = tempfile::tempdir().unwrap();
+        let (api, db) = interface(dir.path());
+        let path = dir.path().join("sync/doc");
+        db.upsert_item(&DbItem {
+            id: "item".into(),
+            local_path: path.clone(),
+            name: "doc".into(),
+            parent_id: Some("root".into()),
+            etag: None,
+            ctag: None,
+            size: 0,
+            modified_at: None,
+            created_at: None,
+            sha1_hash: None,
+            quick_xor_hash: None,
+            is_folder: false,
+            is_placeholder: false,
+            sync_state: SyncState::Synced,
+            pinned: false,
+        })
+        .await
+        .unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"local").unwrap();
+        let entry = PendingUpload {
+            item_id: "item".into(),
+            parent_id: "root".into(),
+            name: "doc".into(),
+            source_path: source,
+            attempts: 0,
+            next_attempt: chrono::Utc::now(),
+            last_error: None,
+        };
+        db.enqueue_upload(&entry).await.unwrap();
+        assert!(db.preserve_conflict(&entry).await.unwrap());
+        let details = api.get_conflict_details(false).await.unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].0, api.failed_uploads(0).await.unwrap()[0].0);
+        assert_eq!(details[0].1, path.to_string_lossy());
+        assert_eq!(std::fs::read(&details[0].2).unwrap(), b"local");
+        assert_eq!(
+            api.get_conflicts().await.unwrap(),
+            vec![(details[0].1.clone(), details[0].2.clone())]
+        );
+        let destination = dir.path().join("export");
+        api.recover_upload(details[0].0, destination.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        assert!(api.get_conflict_details(false).await.unwrap().is_empty());
     }
 }

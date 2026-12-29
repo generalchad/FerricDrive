@@ -18,6 +18,10 @@ trait OneDriveControl {
     async fn get_state_counts(&self) -> zbus::Result<Vec<(String, u32)>>;
     async fn get_attention_items(&self, limit: u32) -> zbus::Result<Vec<(String, String)>>;
     async fn failed_uploads(&self, after: i64) -> zbus::Result<Vec<(i64, String, String)>>;
+    async fn get_conflict_details(
+        &self,
+        include_legacy: bool,
+    ) -> zbus::Result<Vec<(i64, String, String)>>;
     async fn recover_upload(&self, id: i64, destination: String) -> zbus::Result<()>;
     async fn force_sync(&self, path: String) -> zbus::Result<()>;
     async fn is_paused(&self) -> zbus::Result<bool>;
@@ -69,6 +73,9 @@ enum Command {
         path: String,
     },
 
+    /// List up to 50 active Files On-Demand conflicts by recovery ID and original path
+    Conflicts,
+
     /// List up to 50 stopped uploads with recovery IDs
     FailedUploads {
         /// Continue after this recovery ID
@@ -78,7 +85,7 @@ enum Command {
 
     /// Save a failed upload to a new file outside OneDrive
     RecoverUpload {
-        /// Recovery ID from failed-uploads
+        /// Recovery ID from conflicts or failed-uploads
         id: i64,
         destination: String,
     },
@@ -137,6 +144,7 @@ async fn main() -> Result<()> {
         Command::Pause => cmd_pause().await,
         Command::Resume => cmd_resume().await,
         Command::Sync { path } => cmd_sync(path).await,
+        Command::Conflicts => cmd_conflicts().await,
         Command::FailedUploads { after } => cmd_failed_uploads(after).await,
         Command::RecoverUpload { id, destination } => cmd_recover_upload(id, destination).await,
         Command::Config => cmd_config(),
@@ -347,6 +355,40 @@ async fn cmd_resume() -> Result<()> {
     let proxy = make_proxy(&conn).await?;
     proxy.resume().await.context("resume D-Bus call")?;
     println!("Sync resumed.");
+    Ok(())
+}
+
+fn conflict_line(id: i64, path: &str, kept: &str) -> String {
+    if id == 0 {
+        format!("Legacy copy  {path:?}  (review in the flyout)")
+    } else if kept.is_empty() {
+        format!("{id}  {path:?}  (no snapshot found, check local source)")
+    } else {
+        format!("{id}  {path:?}")
+    }
+}
+
+async fn cmd_conflicts() -> Result<()> {
+    let conn = Connection::session().await.context("connect to D-Bus")?;
+    let rows = make_proxy(&conn)
+        .await?
+        .get_conflict_details(true)
+        .await
+        .context(
+            "list conflicts (requires an updated daemon, try odctl failed-uploads for history)",
+        )?;
+    if rows.is_empty() {
+        println!("No active Files On-Demand conflicts.");
+    }
+    for (id, path, kept) in &rows {
+        println!("{}", conflict_line(*id, path, kept));
+    }
+    if rows.iter().any(|(id, _, _)| *id > 0) {
+        println!("Save a local copy with `odctl recover-upload ID DESTINATION`.");
+    }
+    if rows.len() == 50 {
+        println!("Showing up to 50 conflicts. Export copies to reveal older entries.");
+    }
     Ok(())
 }
 
@@ -650,6 +692,18 @@ mod tests {
             panic!("expected sync")
         };
         assert!(std::path::Path::new(&sync_target(&path).unwrap()).is_absolute());
+    }
+
+    #[test]
+    fn conflicts_identify_revisions_without_printing_private_snapshot_paths() {
+        assert!(matches!(
+            Cli::try_parse_from(["odctl", "conflicts"]).unwrap().command,
+            Command::Conflicts
+        ));
+        assert!(Cli::try_parse_from(["odctl", "conflicts", "path"]).is_err());
+        assert_eq!(conflict_line(5, "doc\nx", "private"), r#"5  "doc\nx""#);
+        assert!(conflict_line(4, "doc", "").contains("no snapshot"));
+        assert!(conflict_line(0, "doc", "legacy").starts_with("Legacy copy"));
     }
 
     #[test]

@@ -931,24 +931,28 @@ impl Database {
 
     // A delta may replace the item or its state before the next UI poll.
     // Keep reporting the original path until the user exports that version.
-    pub(crate) async fn active_conflicts(&self, limit: usize) -> Result<Vec<(PathBuf, String)>> {
+    pub(crate) async fn active_conflicts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(i64, PathBuf, String)>> {
         let dir = self.recovery_dir.clone();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT conflict_path,snapshot FROM failed_uploads
+                "SELECT id,conflict_path,snapshot FROM failed_uploads
                 WHERE conflict_path IS NOT NULL ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = stmt
                 .query_map([limit as i64], |r| {
-                    let path: String = r.get(0)?;
-                    let name: Option<String> = r.get(1)?;
+                    let id: i64 = r.get(0)?;
+                    let path: String = r.get(1)?;
+                    let name: Option<String> = r.get(2)?;
                     let kept = name
                         .filter(|n| Path::new(n).file_name() == Some(n.as_ref()))
                         .map(|n| dir.join(n))
                         .filter(|p| p.is_file())
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    Ok((PathBuf::from(path), kept))
+                    Ok((id, PathBuf::from(path), kept))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(rows)

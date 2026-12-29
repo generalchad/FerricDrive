@@ -425,21 +425,46 @@ impl SyncEngine {
     /// Files changed in both places, for a review UI.
     pub async fn conflicts(&self, limit: usize) -> Vec<(PathBuf, String)> {
         let mut rows = self.db.active_conflicts(limit).await.unwrap_or_default();
-        // Retain visibility of copies made before the recovery store existed.
-        if let Some(dir) = &self.cache_dir {
-            for item in self
-                .db
-                .conflicted_items(limit.saturating_sub(rows.len()))
-                .await
-                .unwrap_or_default()
-            {
-                let kept = dir.join(format!("conflict-{}", item.id));
-                if kept.is_file() {
-                    rows.push((item.local_path, kept.to_string_lossy().into_owned()));
-                }
+        // Older clients receive whichever sources are still available.
+        let _ = self.append_legacy_conflicts(&mut rows, limit).await;
+        rows.into_iter()
+            .map(|(_, path, kept)| (path, kept))
+            .collect()
+    }
+
+    /// Newest recoverable conflicts followed by legacy cache conflicts, bounded to 50.
+    pub async fn conflict_details(
+        &self,
+        include_legacy: bool,
+    ) -> anyhow::Result<Vec<(i64, PathBuf, String)>> {
+        const LIMIT: usize = 50;
+        let mut rows = self.db.active_conflicts(LIMIT).await?;
+        // The legacy lookup scans items. Pollers already know from state counts
+        // whether any conflict-state items can still have a legacy copy.
+        if include_legacy {
+            self.append_legacy_conflicts(&mut rows, LIMIT).await?;
+        }
+        Ok(rows)
+    }
+
+    async fn append_legacy_conflicts(
+        &self,
+        rows: &mut Vec<(i64, PathBuf, String)>,
+        limit: usize,
+    ) -> anyhow::Result<()> {
+        let Some(dir) = &self.cache_dir else {
+            return Ok(());
+        };
+        if rows.len() >= limit {
+            return Ok(());
+        }
+        for item in self.db.conflicted_items(limit - rows.len()).await? {
+            let kept = dir.join(format!("conflict-{}", item.id));
+            if kept.is_file() {
+                rows.push((0, item.local_path, kept.to_string_lossy().into_owned()));
             }
         }
-        rows
+        Ok(())
     }
 
     /// Top-level folder names, for a selection UI.

@@ -304,6 +304,13 @@ mod tests {
         assert_eq!(restarted.conflicts(1).await.len(), 1);
         let failures = restarted.failed_uploads(0).await.unwrap();
         assert_eq!(failures.len(), 2);
+        let details = restarted.conflict_details(false).await.unwrap();
+        assert_eq!(
+            details.iter().map(|row| row.0).collect::<Vec<_>>(),
+            vec![failures[1].0, failures[0].0]
+        );
+        assert_eq!(details[0].1, details[1].1);
+        assert_eq!(details[0].2, conflicts[0].1);
         let path = root.join("saved");
         restarted
             .recover_upload(failures[0].0, path.clone())
@@ -315,12 +322,17 @@ mod tests {
             .is_err());
         assert_eq!(fs::read(path).unwrap(), b"one");
         assert_eq!(restarted.conflicts(50).await.len(), 1);
+        assert_eq!(
+            restarted.conflict_details(true).await.unwrap()[0].0,
+            failures[1].0
+        );
         restarted
             .recover_upload(failures[1].0, root.join("other"))
             .await
             .unwrap();
         assert_eq!(fs::read(root.join("other")).unwrap(), b"two");
         assert!(restarted.conflicts(50).await.is_empty());
+        assert!(restarted.conflict_details(true).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -336,6 +348,9 @@ mod tests {
             engine.conflicts(50).await,
             vec![(root.join("mount/doc"), String::new())]
         );
+        let details = engine.conflict_details(true).await.unwrap();
+        assert!(details[0].0 > 0);
+        assert_eq!(details[0].2, "");
         assert!(
             !engine
                 .db
@@ -370,5 +385,42 @@ mod tests {
         fs::write(&entry.source_path, b"later").unwrap();
         engine.recover_upload(id, root.join("again")).await.unwrap();
         assert_eq!(fs::read(root.join("again")).unwrap(), b"unsent");
+    }
+
+    #[tokio::test]
+    async fn conflict_details_include_legacy_and_limit_newest_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let engine = engine(root, "unused");
+        let mut item = test_item("legacy", root.join("mount/legacy").to_str().unwrap());
+        item.sync_state = SyncState::Conflict;
+        engine.db.upsert_item(&item).await.unwrap();
+        fs::write(root.join("cache/conflict-legacy"), b"legacy").unwrap();
+        assert!(engine.conflict_details(false).await.unwrap().is_empty());
+        let legacy = engine.conflict_details(true).await.unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].0, 0);
+        assert_eq!(legacy[0].1, item.local_path);
+        for _ in 0..52 {
+            let entry = queue(&engine).await;
+            fs::write(&entry.source_path, b"unsent").unwrap();
+            assert!(engine.db.preserve_conflict(&entry).await.unwrap());
+        }
+        let rows = engine.conflict_details(true).await.unwrap();
+        assert_eq!(rows.len(), 50);
+        assert!(rows.windows(2).all(|pair| pair[0].0 > pair[1].0));
+        assert!(rows.iter().all(|row| row.0 > 0));
+        fs::remove_file(&rows[0].2).unwrap();
+        assert_eq!(engine.conflict_details(true).await.unwrap()[0].2, "");
+    }
+
+    #[tokio::test]
+    async fn conflict_details_propagate_database_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = engine(tmp.path(), "unused");
+        let conn = rusqlite::Connection::open(tmp.path().join("sync.db")).unwrap();
+        conn.execute("DROP TABLE failed_uploads", []).unwrap();
+        assert!(engine.conflict_details(true).await.is_err());
+        assert!(engine.conflicts(50).await.is_empty());
     }
 }

@@ -109,7 +109,9 @@ Stress and live-account validation remain open.
 QuickXorHash, resumable downloads/uploads, durable upload sessions and retry
 entries, ETag update preconditions, conflict copies, and bounded retry are
 implemented. Stopped uploads and FUSE conflicts have durable records and local
-export via `odctl`. A mount and private D-Bus test covers conflict recovery. Live-account conflict and offline acceptance remain open.
+export via `odctl`. The `conflicts` command identifies each active revision
+by recovery ID and original path. A mount and private D-Bus test covers
+conflict recovery. Live-account conflict and offline acceptance remain open.
 
 ### M4 - Desktop and CLI controls
 

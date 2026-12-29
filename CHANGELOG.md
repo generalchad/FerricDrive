@@ -6,6 +6,11 @@ Notable user-visible FerricDrive changes, newest first. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `odctl conflicts` lists active Files On-Demand conflicts with recovery
+  IDs and original paths, including multiple edits of the same file.
+
 ### Fixed
 
 - New Azure CLI registrations include the localhost redirect for browser

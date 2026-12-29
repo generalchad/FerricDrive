@@ -119,6 +119,11 @@ disposable account to verify that a backed-up edit survives sign-in recovery.
 Compare the exported copy privately before resuming.
 
 - Exercise offline, sleep/resume, throttling, and 410 delta resync.
+- In Files On-Demand, edit the same file on two disposable clients while
+  offline. Reconnect, restart and check `odctl conflicts`. Save each local
+  edit separately, verify that a taken destination is refused and compare
+  both versions privately. Check that the cloud version stays unchanged
+  and that each saved ID remains in `odctl failed-uploads`.
 - Test large drives, many small files, and nested selected folders.
 - Install, upgrade, uninstall, and purge on a clean Linux user account.
 - In full local sync, verify against a real drive that a delete with an outdated
